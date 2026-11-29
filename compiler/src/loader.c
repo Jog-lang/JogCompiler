@@ -34,9 +34,11 @@
 
    jog.mod is found by walking parents of start, which may be a file or a
    directory. The manifest is jog.mod v2 (docs/design/Packages.md): a module
-   line, then version, kind, jog, require, export, link, link.<os>, and
-   targets lines. A V1 file (module and link lines) is a valid v2 file. Each
-   --module <name>=<dir> names a library whose jog.mod is <dir>/jog.mod.
+   line, then version, kind, jog, require, export, link, link.<os|config>,
+   libdir, config, and targets lines. A V1 file (module and link lines) is a
+   valid v2 file. Each --module <name>=<dir> names a library whose jog.mod is
+   <dir>/jog.mod. Declared config selectors are skipped here; jog-build
+   applies libdir.<config> via --libdir when --config is selected.
 
    The first segment of an import in module M is, in order: std, the
    standard library at std_root (JOG_ROOT/std when JOG_ROOT is set and
@@ -97,6 +99,8 @@ typedef struct Module {
     CtDa targets;  /* const char *, jog.mod `targets` names; empty when absent */
     bool has_targets;
     CtPos targets_pos;
+    CtDa configs; /* const char *, jog.mod `config` names; empty when absent */
+    bool has_configs;
 } Module;
 
 typedef struct PkgState {
@@ -544,10 +548,10 @@ static int word_in(const char *text, size_t len, const char *const *words, size_
     return 0;
 }
 
-static const char *const g_reserved_words[] = {"source",  "replace",  "config", "include",
-                                               "exclude", "provides", "needs"};
-static const char *const g_known_words[] = {"module", "version", "kind",    "jog",  "require",
-                                            "export", "link",    "libdir", "targets"};
+static const char *const g_reserved_words[] = {"source",  "replace",  "include", "exclude",
+                                               "provides", "needs"};
+static const char *const g_known_words[] = {"module", "version", "kind",    "jog",     "require",
+                                            "export", "link",    "libdir", "targets", "config"};
 
 static int is_reserved_directive(Tok tok) {
     size_t base = 0;
@@ -571,6 +575,22 @@ static const ModLine *find_line(const CtDa *lines, const char *text, size_t len)
         }
     }
     return NULL;
+}
+
+static int config_named(const Module *mod, Tok name) {
+    size_t i = 0;
+    for (i = 0; i < mod->configs.count; i++) {
+        const char *got = *(const char **)ct_da_at((CtDa *)&mod->configs, i);
+        if (got && strlen(got) == name.len && memcmp(got, name.ptr, name.len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int is_link_os(Tok target) {
+    return tok_is(target, "windows") || tok_is(target, "linux") || tok_is(target, "macos") ||
+           tok_is(target, "emscripten");
 }
 
 /* A directive with exactly one word after it. */
@@ -598,6 +618,81 @@ static int push_line(Loader *loader, CtDa *lines, Tok tok, CtPos pos) {
     return 1;
 }
 
+/* First pass: record `config <name>...` so link.<config> / libdir.<config>
+   can be classified before those lines are reached. */
+static int scan_configs(Loader *loader, const CtFile *file, Module *mod) {
+    const char *data = file->data;
+    size_t size = file->size;
+    size_t at = 0;
+    unsigned line_no = 1;
+    int ok = 1;
+    while (at < size) {
+        size_t line_start = at;
+        size_t line_len = 0;
+        size_t cursor = 0;
+        Tok toks[8];
+        size_t n = 0;
+        size_t t = 0;
+        while (at < size && data[at] != '\n' && data[at] != '\r') {
+            at++;
+        }
+        line_len = at - line_start;
+        if (at < size && data[at] == '\r') {
+            at++;
+        }
+        if (at < size && data[at] == '\n') {
+            at++;
+        }
+        memset(toks, 0, sizeof toks);
+        while (n < 8 && next_tok(data + line_start, line_len, &cursor, &toks[n])) {
+            n++;
+        }
+        if (n > 0 && tok_is(toks[0], "config")) {
+            CtPos pos = manifest_pos(file, line_no, toks[0].column);
+            if (mod->has_configs) {
+                LOAD_ERROR(loader, pos, "jog.mod: duplicate config declaration");
+                ok = 0;
+            } else if (n < 2) {
+                LOAD_ERROR(loader, pos, "jog.mod: missing config name");
+                ok = 0;
+            } else {
+                mod->has_configs = true;
+                for (t = 1; t < n; t++) {
+                    const char *name = NULL;
+                    if (!is_ident_token(toks[t])) {
+                        LOAD_ERROR(loader, manifest_pos(file, line_no, toks[t].column),
+                                   "jog.mod: config name '%.*s' is not an identifier", (int)toks[t].len,
+                                   toks[t].ptr);
+                        ok = 0;
+                        continue;
+                    }
+                    if (is_link_os(toks[t])) {
+                        LOAD_ERROR(loader, manifest_pos(file, line_no, toks[t].column),
+                                   "jog.mod: config name '%.*s' collides with a link/libdir OS target",
+                                   (int)toks[t].len, toks[t].ptr);
+                        ok = 0;
+                        continue;
+                    }
+                    if (config_named(mod, toks[t])) {
+                        LOAD_ERROR(loader, manifest_pos(file, line_no, toks[t].column),
+                                   "jog.mod: config '%.*s' is listed twice", (int)toks[t].len, toks[t].ptr);
+                        ok = 0;
+                        continue;
+                    }
+                    name = intern_tok(loader, toks[t]);
+                    if (!name || !ct_da_push(&mod->configs, &name)) {
+                        LOAD_ERROR(loader, pos, "out of memory");
+                        ok = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        line_no++;
+    }
+    return ok;
+}
+
 static bool parse_manifest(Loader *loader, const CtFile *file, Module *mod) {
     const char *data = file->data;
     size_t size = file->size;
@@ -611,6 +706,10 @@ static bool parse_manifest(Loader *loader, const CtFile *file, Module *mod) {
     int ok = 1;
     int any_export = 0;
     CtPos first_export = {0};
+
+    if (!scan_configs(loader, file, mod)) {
+        return false;
+    }
 
     while (at < size) {
         size_t line_start = at;
@@ -702,30 +801,41 @@ static bool parse_manifest(Loader *loader, const CtFile *file, Module *mod) {
             line_no++;
             continue;
         }
-        if (tok_is(first, "link") || (first.len > 5 && memcmp(first.ptr, "link.", 5) == 0)) {
+        if (tok_is(first, "config")) {
+            /* Already recorded in scan_configs. */
+        } else if (tok_is(first, "link") || (first.len > 5 && memcmp(first.ptr, "link.", 5) == 0)) {
             int keep = 1;
             if (first.len > 4) {
                 Tok target;
                 target.ptr = first.ptr + 5;
                 target.len = first.len - 5;
                 target.column = first.column + 5;
-                if (!tok_is(target, "windows") && !tok_is(target, "linux") && !tok_is(target, "macos") &&
-                    !tok_is(target, "emscripten")) {
+                if (is_link_os(target)) {
+                    /* Freestanding wasm32 links no host libraries. Emscripten keeps
+                       link.emscripten only among targeted lines. */
+                    if (loader->program->options.emscripten) {
+                        keep = tok_is(target, "emscripten");
+                    } else if (loader->program->options.ptr_size == 4) {
+                        keep = 0;
+                    } else {
+                        keep = tok_is(target, jog_host_os());
+                    }
+                } else if (mod->has_configs && config_named(mod, target)) {
+                    /* Build-config selector: jog-build filters; seed skips. */
+                    keep = 0;
+                } else if (mod->has_configs && is_ident_token(target)) {
+                    LOAD_ERROR(loader, manifest_pos(file, line_no, target.column),
+                               "jog.mod: unknown config '%.*s'", (int)target.len, target.ptr);
+                    ok = 0;
+                    line_no++;
+                    continue;
+                } else {
                     LOAD_ERROR(loader, manifest_pos(file, line_no, target.column),
                                "jog.mod: unknown target '%.*s'; expected windows, linux, macos, or emscripten",
                                (int)target.len, target.ptr);
                     ok = 0;
                     line_no++;
                     continue;
-                }
-                /* Freestanding wasm32 links no host libraries. Emscripten keeps
-                   link.emscripten only among targeted lines. */
-                if (loader->program->options.emscripten) {
-                    keep = tok_is(target, "emscripten");
-                } else if (loader->program->options.ptr_size == 4) {
-                    keep = 0;
-                } else {
-                    keep = tok_is(target, jog_host_os());
                 }
             }
             if (!one_word(loader, file, line_no, toks, n, "library name")) {
@@ -744,21 +854,29 @@ static bool parse_manifest(Loader *loader, const CtFile *file, Module *mod) {
                 target.ptr = first.ptr + 7;
                 target.len = first.len - 7;
                 target.column = first.column + 7;
-                if (!tok_is(target, "windows") && !tok_is(target, "linux") && !tok_is(target, "macos") &&
-                    !tok_is(target, "emscripten")) {
+                if (is_link_os(target)) {
+                    if (loader->program->options.emscripten) {
+                        keep = tok_is(target, "emscripten");
+                    } else if (loader->program->options.ptr_size == 4) {
+                        keep = 0;
+                    } else {
+                        keep = tok_is(target, jog_host_os());
+                    }
+                } else if (mod->has_configs && config_named(mod, target)) {
+                    keep = 0;
+                } else if (mod->has_configs && is_ident_token(target)) {
+                    LOAD_ERROR(loader, manifest_pos(file, line_no, target.column),
+                               "jog.mod: unknown config '%.*s'", (int)target.len, target.ptr);
+                    ok = 0;
+                    line_no++;
+                    continue;
+                } else {
                     LOAD_ERROR(loader, manifest_pos(file, line_no, target.column),
                                "jog.mod: unknown target '%.*s'; expected windows, linux, macos, or emscripten",
                                (int)target.len, target.ptr);
                     ok = 0;
                     line_no++;
                     continue;
-                }
-                if (loader->program->options.emscripten) {
-                    keep = tok_is(target, "emscripten");
-                } else if (loader->program->options.ptr_size == 4) {
-                    keep = 0;
-                } else {
-                    keep = tok_is(target, jog_host_os());
                 }
             }
             if (!one_word(loader, file, line_no, toks, n, "library search path")) {
@@ -1012,13 +1130,15 @@ static bool module_init(Module *mod) {
     memset(mod, 0, sizeof *mod);
     if (!ct_da_init(&mod->requires, sizeof(ModLine)) || !ct_da_init(&mod->test_requires, sizeof(ModLine)) ||
         !ct_da_init(&mod->exports, sizeof(ModLine)) || !ct_da_init(&mod->links, sizeof(const char *)) ||
-        !ct_da_init(&mod->libdirs, sizeof(const char *)) || !ct_da_init(&mod->targets, sizeof(const char *))) {
+        !ct_da_init(&mod->libdirs, sizeof(const char *)) || !ct_da_init(&mod->targets, sizeof(const char *)) ||
+        !ct_da_init(&mod->configs, sizeof(const char *))) {
         ct_da_free(&mod->requires);
         ct_da_free(&mod->test_requires);
         ct_da_free(&mod->exports);
         ct_da_free(&mod->links);
         ct_da_free(&mod->libdirs);
         ct_da_free(&mod->targets);
+        ct_da_free(&mod->configs);
         return false;
     }
     return true;
@@ -1031,6 +1151,7 @@ static void module_free(Module *mod) {
     ct_da_free(&mod->links);
     ct_da_free(&mod->libdirs);
     ct_da_free(&mod->targets);
+    ct_da_free(&mod->configs);
 }
 
 static void loader_free(Loader *loader) {
