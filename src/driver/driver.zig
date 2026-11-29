@@ -33,7 +33,7 @@ fn isForeignPlatformSource(basename: []const u8) bool {
     return false;
 }
 
-pub const version_string = "jog 0.2.14-v2 (zig host, object+std/core; ir→asm→native | ir→c→emcc; jog test; @fuzz; jog ide; jog bindgen; --object)";
+pub const version_string = "jog 0.2.15-v2 (zig host, object+std/core; ir→asm→native | ir→c→emcc; jog test; @fuzz; jog ide; jog bindgen; --object; emit-object)";
 
 pub fn cmdVersion(writer: anytype) !void {
     try writer.print("{s}\n", .{version_string});
@@ -1009,6 +1009,8 @@ pub fn cmdBuildOpts(allocator: std.mem.Allocator, path: []const u8, out_path: []
         var objs: std.ArrayListUnmanaged([]const u8) = .{};
         for (opts.cli_objects) |o| try objs.append(a, try a.dupe(u8, o));
         program.extra_objects = try objs.toOwnedSlice(a);
+        // JOG-246: elide bodies listed in sibling `<object>.symbols` (from emit-object).
+        try elideCoveredBodies(allocator, &program, opts.cli_objects, writer);
     }
 
     if (std.fs.path.dirname(out_path)) |dir| {
@@ -1016,6 +1018,163 @@ pub fn cmdBuildOpts(allocator: std.mem.Allocator, path: []const u8, out_path: []
     }
 
     try link.buildExecutableTargeted(allocator, &program, out_path, opts.keep_asm, opts.keep_c, opts.target, writer);
+}
+
+pub const EmitObjectOptions = struct {
+    keep_asm: bool = false,
+    modules: []const ModuleMapping = &.{},
+};
+
+/// JOG-246: compile `@export` free functions of a library into a native `.o` / `.a`.
+/// No `main` required. Package globals / methods are out of scope for this slice.
+pub fn cmdEmitObject(allocator: std.mem.Allocator, path: []const u8, out_path: []const u8, opts: EmitObjectOptions, writer: anytype) !void {
+    var unit = try loadPathOpts(allocator, path, writer, .{ .modules = opts.modules });
+    defer unit.deinit();
+    const expanded = try expand_mod.expandAnnotations(&unit.file);
+    if (expanded.diagnostics.len > 0) {
+        for (expanded.diagnostics) |d| {
+            try writer.print("error: {s}\n", .{d.message});
+        }
+        std.process.exit(1);
+    }
+    var result = try check_mod.check(allocator, &unit.file);
+    defer result.deinit();
+    if (!result.ok) {
+        for (result.diagnostics) |d| {
+            try writer.print("error: {s}\n", .{d.message});
+        }
+        std.process.exit(1);
+    }
+
+    var export_names: std.StringHashMapUnmanaged(void) = .{};
+    defer export_names.deinit(allocator);
+    try collectLibExportNames(allocator, &unit, &export_names);
+    if (export_names.count() == 0) {
+        try writer.writeAll("emit-object: no @export functions in library sources (JOG-246 slice)\n");
+        std.process.exit(1);
+    }
+
+    var program = ir.lower(allocator, &unit.file, &result) catch |err| {
+        try writer.print("lower error: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    defer program.deinit();
+
+    if (program.globals.len > 0) {
+        try writer.writeAll("emit-object: package globals are not supported in this slice (JOG-246)\n");
+        std.process.exit(1);
+    }
+
+    try filterFuncsToExports(allocator, &program, &export_names, writer);
+    if (program.funcs.len == 0) {
+        try writer.writeAll("emit-object: no matching @export function bodies after lower\n");
+        std.process.exit(1);
+    }
+
+    if (std.fs.path.dirname(out_path)) |dir| {
+        std.fs.cwd().makePath(dir) catch {};
+    }
+    try link.buildObject(allocator, &program, out_path, opts.keep_asm, writer);
+}
+
+fn isStdOrCorePath(path: []const u8) bool {
+    // Match …/std/… or …/core/… (and Windows-ish backslashes).
+    if (std.mem.indexOf(u8, path, "/std/") != null or std.mem.indexOf(u8, path, "\\std\\") != null) return true;
+    if (std.mem.indexOf(u8, path, "/core/") != null or std.mem.indexOf(u8, path, "\\core\\") != null) return true;
+    if (std.mem.endsWith(u8, path, "/std") or std.mem.endsWith(u8, path, "\\std")) return true;
+    if (std.mem.endsWith(u8, path, "/core") or std.mem.endsWith(u8, path, "\\core")) return true;
+    return false;
+}
+
+fn collectExportsFromDecls(decls: []const ast.Decl, into: *std.StringHashMapUnmanaged(void), allocator: std.mem.Allocator) !void {
+    for (decls) |d| {
+        switch (d) {
+            .fn_decl, .actual_fn => |fd| {
+                if (fd.exported and fd.body != null and fd.type_params.len == 0) {
+                    try into.put(allocator, fd.name, {});
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn collectLibExportNames(allocator: std.mem.Allocator, unit: *const Unit, into: *std.StringHashMapUnmanaged(void)) !void {
+    if (unit.parts.len == 0) {
+        if (unit.paths.len > 0 and isStdOrCorePath(unit.paths[0])) return;
+        try collectExportsFromDecls(unit.file.decls, into, allocator);
+        return;
+    }
+    for (unit.parts, 0..) |part, i| {
+        const p = if (i < unit.paths.len) unit.paths[i] else "";
+        if (isStdOrCorePath(p)) continue;
+        try collectExportsFromDecls(part.decls, into, allocator);
+    }
+}
+
+fn filterFuncsToExports(
+    allocator: std.mem.Allocator,
+    program: *ir.Program,
+    export_names: *const std.StringHashMapUnmanaged(void),
+    writer: anytype,
+) !void {
+    const a = program.arena.allocator();
+    var kept: std.ArrayListUnmanaged(ir.Func) = .{};
+    for (program.funcs) |f| {
+        if (export_names.get(f.name) == null) continue;
+        // Ensure the object exports the symbol for `--object` consumers.
+        var copy = f;
+        copy.exported = true;
+        try kept.append(a, copy);
+    }
+    program.funcs = try kept.toOwnedSlice(a);
+    _ = allocator;
+    _ = writer;
+}
+
+fn elideCoveredBodies(
+    allocator: std.mem.Allocator,
+    program: *ir.Program,
+    objects: []const []const u8,
+    writer: anytype,
+) !void {
+    var elide: std.StringHashMapUnmanaged(void) = .{};
+    defer {
+        var it = elide.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        elide.deinit(allocator);
+    }
+    for (objects) |obj| {
+        const sym_path = try std.fmt.allocPrint(allocator, "{s}.symbols", .{obj});
+        defer allocator.free(sym_path);
+        const data = std.fs.cwd().readFileAlloc(allocator, sym_path, 1024 * 1024) catch continue;
+        defer allocator.free(data);
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line_raw| {
+            const line = std.mem.trim(u8, line_raw, " \t\r");
+            if (line.len == 0) continue;
+            const gop = try elide.getOrPut(allocator, line);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = try allocator.dupe(u8, line);
+            }
+        }
+    }
+    if (elide.count() == 0) return;
+
+    const a = program.arena.allocator();
+    var kept: std.ArrayListUnmanaged(ir.Func) = .{};
+    var n_elided: usize = 0;
+    for (program.funcs) |f| {
+        if (elide.contains(f.name)) {
+            n_elided += 1;
+            continue;
+        }
+        try kept.append(a, f);
+    }
+    program.funcs = try kept.toOwnedSlice(a);
+    if (n_elided > 0) {
+        try writer.print("elided {d} function body(ies) covered by --object (JOG-246)\n", .{n_elided});
+    }
 }
 
 fn mergeLinkMeta(allocator: std.mem.Allocator, program: *ir.Program, path: []const u8, cli_libdirs: []const []const u8, build_target: []const u8) !void {
@@ -1796,7 +1955,11 @@ pub fn usage(writer: anytype) !void {
         \\                          wasm32-emscripten: IR → C → emcc (.html/.js)
         \\                          @link / jog.mod link.* → -l; libdir → -L (+ rpath native)
         \\                          --object: link a .o/.a from .jogz obj/<target>/ (JOG-237)
+        \\                          sibling <object>.symbols elides covered bodies (JOG-246)
         \\                          jog.mod require path| --module for deps
+        \\  emit-object <path> -o OUT.a|.o [--keep-asm] [--module name=dir]...
+        \\                          library @export fns → native object / archive (JOG-246)
+        \\                          writes OUT.symbols for consumer body elision
         \\  bindgen <header> [-o OUT] [--prefix P] [--link LIB] [-I DIR]... [-D MACRO]...
         \\                          generate Jog extern bindings via libclang
         \\                          (runs sibling jog-bindgen; compiler stays free of libclang)

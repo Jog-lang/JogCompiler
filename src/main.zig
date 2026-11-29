@@ -399,6 +399,64 @@ pub fn main() !void {
         }, stdout);
         return;
     }
+    if (std.mem.eql(u8, cmd, "emit-object")) {
+        var path: ?[]const u8 = null;
+        var out_path: ?[]const u8 = null;
+        var keep_asm = false;
+        var modules: std.ArrayListUnmanaged(driver.ModuleMapping) = .{};
+        defer {
+            for (modules.items) |m| {
+                allocator.free(m.name);
+                allocator.free(m.dir);
+            }
+            modules.deinit(allocator);
+        }
+        while (args.next()) |a| {
+            if (std.mem.eql(u8, a, "-o")) {
+                out_path = args.next() orelse {
+                    try stderr.writeAll("emit-object: -o needs a path\n");
+                    std.process.exit(2);
+                };
+            } else if (std.mem.eql(u8, a, "--keep-asm")) {
+                keep_asm = true;
+            } else if (std.mem.eql(u8, a, "--module")) {
+                const v = args.next() orelse {
+                    try stderr.writeAll("emit-object: --module needs name=dir\n");
+                    std.process.exit(2);
+                };
+                const m = parseModuleFlag(allocator, v) catch {
+                    try stderr.writeAll("emit-object: --module needs name=dir\n");
+                    std.process.exit(2);
+                };
+                try modules.append(allocator, m);
+            } else if (std.mem.startsWith(u8, a, "--module=")) {
+                const m = parseModuleFlag(allocator, a["--module=".len..]) catch {
+                    try stderr.writeAll("emit-object: --module needs name=dir\n");
+                    std.process.exit(2);
+                };
+                try modules.append(allocator, m);
+            } else if (std.mem.startsWith(u8, a, "-")) {
+                try stderr.print("emit-object: unknown arg {s}\n", .{a});
+                std.process.exit(2);
+            } else if (path == null) {
+                path = a;
+            } else {
+                try stderr.print("emit-object: unexpected arg {s}\n", .{a});
+                std.process.exit(2);
+            }
+        }
+        try driver.cmdEmitObject(allocator, path orelse {
+            try stderr.writeAll("emit-object: missing file\n");
+            std.process.exit(2);
+        }, out_path orelse {
+            try stderr.writeAll("emit-object: -o OUT.a|.o is required\n");
+            std.process.exit(2);
+        }, .{
+            .keep_asm = keep_asm,
+            .modules = modules.items,
+        }, stdout);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "deps")) {
         var path: []const u8 = ".";
         var flags = false;

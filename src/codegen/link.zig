@@ -33,6 +33,71 @@ pub fn buildExecutableTargeted(
     }
 }
 
+/// JOG-246: native asm → `zig cc -c` → `.o`, optionally `ar rcs` → `.a`.
+/// Writes `<out>.symbols` (one exported symbol name per line) for consumer body elision.
+pub fn buildObject(
+    allocator: std.mem.Allocator,
+    program: *const ir.Program,
+    out_path: []const u8,
+    keep_asm: bool,
+    writer: anytype,
+) !void {
+    const want_archive = std.mem.endsWith(u8, out_path, ".a");
+    const obj_path = if (want_archive)
+        try std.fmt.allocPrint(allocator, "{s}.o", .{stripExt(out_path)})
+    else
+        try allocator.dupe(u8, out_path);
+    defer if (want_archive) allocator.free(obj_path);
+
+    const asm_path = try std.fmt.allocPrint(allocator, "{s}.s", .{stripExt(obj_path)});
+    defer allocator.free(asm_path);
+
+    if (std.fs.path.dirname(asm_path)) |dir| {
+        std.fs.cwd().makePath(dir) catch {};
+    }
+    {
+        const f = try std.fs.cwd().createFile(asm_path, .{});
+        defer f.close();
+        try asm_emit.emit(allocator, program, f.writer());
+    }
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .{};
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ "zig", "cc", "-c", "-o", obj_path, asm_path });
+    try runTool(allocator, argv.items, writer);
+
+    if (want_archive) {
+        var ar_argv: std.ArrayListUnmanaged([]const u8) = .{};
+        defer ar_argv.deinit(allocator);
+        try ar_argv.appendSlice(allocator, &.{ "ar", "rcs", out_path, obj_path });
+        try runTool(allocator, ar_argv.items, writer);
+        std.fs.cwd().deleteFile(obj_path) catch {};
+    }
+
+    try writeSymbolsFile(allocator, program, out_path);
+
+    if (!keep_asm) {
+        std.fs.cwd().deleteFile(asm_path) catch {};
+    } else {
+        try writer.print("kept asm {s}\n", .{asm_path});
+    }
+    try writer.print("wrote {s} (IR→asm→object, JOG-246)\n", .{out_path});
+}
+
+fn writeSymbolsFile(allocator: std.mem.Allocator, program: *const ir.Program, out_path: []const u8) !void {
+    const sym_path = try std.fmt.allocPrint(allocator, "{s}.symbols", .{out_path});
+    defer allocator.free(sym_path);
+    const f = try std.fs.cwd().createFile(sym_path, .{});
+    defer f.close();
+    var bw = std.io.bufferedWriter(f.writer());
+    const w = bw.writer();
+    for (program.funcs) |func| {
+        if (!func.exported) continue;
+        try w.print("{s}\n", .{func.name});
+    }
+    try bw.flush();
+}
+
 fn buildNative(
     allocator: std.mem.Allocator,
     program: *const ir.Program,

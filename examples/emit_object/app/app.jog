@@ -1,0 +1,8 @@
+// Consumer compiles lib src/ but elides add via .symbols (JOG-246).
+fn main() {
+    if (add(20, 22) == 42) {
+        print("emit-object ok\n")
+    } else {
+        panic("emit-object fail\n")
+    }
+}
