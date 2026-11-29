@@ -5636,9 +5636,13 @@ fn lowerCall(ctx: *Ctx, c: ast.Call) LowerError!u32 {
         }
         // Stackful coro (gate step 1): go enqueues; yield round-robins on one OS thread.
         // JOG-242: jogrt_go returns the coro/task id.
+        // JOG-245: jogrt_go wants a raw code pointer. Bare fn names lower as fat
+        // `{code,env}` iface_fn values — unwrap the code word before enqueue.
         if (std.mem.eql(u8, name, "go")) {
             if (c.args.len != 2) return error.TooManyArgs;
-            const fp = try lowerExpr(ctx, c.args[0]);
+            const fp_pair = try lowerExpr(ctx, c.args[0]);
+            const fp = try ctx.fresh();
+            try ctx.emit(.{ .op = .load, .dst = fp, .src0 = fp_pair });
             const arg = try lowerExpr(ctx, c.args[1]);
             const cid = ctx.callee_map.get("jogrt_go").?;
             const d = try ctx.fresh();

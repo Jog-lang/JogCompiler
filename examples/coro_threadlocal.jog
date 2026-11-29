@@ -1,6 +1,6 @@
 // JOG-227: `@threadLocal var` is per OS worker, not per coroutine / process.
 // Writers run only on a secondary Dispatcher so they never touch main's replica.
-// Prefer `go { }` — `go(fn,arg)` + coro_drain SEGV is a known v2 tip issue.
+// Uses `go { }` (structured). Direct `go(fn,arg)` + coro_drain also works (JOG-245).
 
 @threadLocal var tls_flag: i64 = 0
 

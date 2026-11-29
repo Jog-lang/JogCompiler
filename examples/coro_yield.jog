@@ -1,7 +1,7 @@
-// Gate step 1 proof (still valid): stackful cooperative yield on one OS thread.
-// Use dispatcher_single so interleaving stays deterministic under the pool runtime.
-// go(fn, arg) enqueues; yield() round-robins; coro_drain() runs until only main remains.
-// Expected: a1 b1 a2 b2 a3 b3 done (interleaved), not a1 a2 a3 b1 b2 b3.
+// Gate step 1 / JOG-245 regression: stackful go(fn,arg) + yield + coro_drain.
+// Use dispatcher_single so the demo stays on one OS thread under the pool runtime.
+// go(fn, arg) must pass a raw code pointer (not a fat iface_fn pair) to jogrt_go.
+// Expected: both a and b run to completion, then "done" (no SEGV).
 
 fn a(arg: *byte) {
     print("a1\n")
