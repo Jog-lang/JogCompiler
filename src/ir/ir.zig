@@ -1601,7 +1601,6 @@ fn lowerFn(
     pending_funcs: *std.ArrayListUnmanaged(Func),
     lambda_seq: *u32,
 ) !Func {
-    std.debug.print("lowerFn:{s}\n", .{fl.name});
     var slots: std.StringHashMapUnmanaged(u32) = .{};
     var meta: std.StringHashMapUnmanaged(SlotMeta) = .{};
     var next_slot: u32 = 0;

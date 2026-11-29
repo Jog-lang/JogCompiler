@@ -24,6 +24,8 @@ jog check <path>
 jog test [path] [--fuzz NAME] [--fuzz-iters N]
 jog build <path> -o <out> [--keep-asm] [--keep-c] [--race]
               [--target wasm32-emscripten] [--libdir DIR | -L DIR]...
+              [--object PATH]...
+jog emit-object <path> -o <out.a|.o>   # JOG-246: @export fns → .a + .symbols
 jog bindgen <header> [-o OUT] [--prefix P] [--link LIB] [-I DIR]... [-D MACRO]...
 jog deps [path]
 ```
@@ -78,6 +80,7 @@ zig build
 ./zig-out/bin/jog build examples/if_expr.jog -o out/if_expr && ./out/if_expr
 ./zig-out/bin/jog build examples/defer_break_cont.jog -o out/defer_break_cont && ./out/defer_break_cont
 ./zig-out/bin/jog build examples/defer_enum.jog -o out/defer_enum && ./out/defer_enum
+bash examples/emit_object/smoke.sh
 
 # Emscripten (JOG-90) — source emsdk first
 source ~/emsdk/emsdk_env.sh

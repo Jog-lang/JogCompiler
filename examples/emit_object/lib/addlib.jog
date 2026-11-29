@@ -1,0 +1,5 @@
+// Pure @export leaf for JOG-246 emit-object → obj/<target>/.a
+@export
+fn add(a: i64, b: i64): i64 {
+    return a + b
+}
