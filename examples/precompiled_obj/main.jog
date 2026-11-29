@@ -1,0 +1,12 @@
+// Smoke: link a precompiled C object with --object (JOG-237).
+extern {
+    fn jog_precompiled_add(a: i64, b: i64): i64
+}
+
+fn main() {
+    if (jog_precompiled_add(20, 22) == 42) {
+        print("precompiled obj ok\n")
+    } else {
+        panic("precompiled obj fail\n")
+    }
+}

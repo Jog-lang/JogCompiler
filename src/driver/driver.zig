@@ -33,7 +33,7 @@ fn isForeignPlatformSource(basename: []const u8) bool {
     return false;
 }
 
-pub const version_string = "jog 0.2.13-v2 (zig host, object+std/core; ir→asm→native | ir→c→emcc; jog test; @fuzz; jog ide; jog bindgen)";
+pub const version_string = "jog 0.2.14-v2 (zig host, object+std/core; ir→asm→native | ir→c→emcc; jog test; @fuzz; jog ide; jog bindgen; --object)";
 
 pub fn cmdVersion(writer: anytype) !void {
     try writer.print("{s}\n", .{version_string});
@@ -953,6 +953,8 @@ pub const BuildOptions = struct {
     race: bool = false,
     target: link.Target = .native,
     cli_libdirs: []const []const u8 = &.{},
+    /// JOG-237: precompiled objects / static libs from `.jogz` `obj/<target>/`.
+    cli_objects: []const []const u8 = &.{},
     modules: []const ModuleMapping = &.{},
     include_test_requires: bool = false,
 };
@@ -1002,6 +1004,12 @@ pub fn cmdBuildOpts(allocator: std.mem.Allocator, path: []const u8, out_path: []
         .wasm32_emscripten => "emscripten",
     };
     try mergeLinkMeta(allocator, &program, path, opts.cli_libdirs, mod_target);
+    if (opts.cli_objects.len > 0) {
+        const a = program.arena.allocator();
+        var objs: std.ArrayListUnmanaged([]const u8) = .{};
+        for (opts.cli_objects) |o| try objs.append(a, try a.dupe(u8, o));
+        program.extra_objects = try objs.toOwnedSlice(a);
+    }
 
     if (std.fs.path.dirname(out_path)) |dir| {
         std.fs.cwd().makePath(dir) catch {};
@@ -1782,10 +1790,12 @@ pub fn usage(writer: anytype) !void {
         \\  build <path> -o OUT [--keep-asm] [--keep-c] [--race]
         \\                          [--target wasm32-emscripten]
         \\                          [--libdir DIR | -L DIR]...
+        \\                          [--object PATH]...
         \\                          [--module name=dir]...
         \\                          native: IR → asm → zig cc
         \\                          wasm32-emscripten: IR → C → emcc (.html/.js)
         \\                          @link / jog.mod link.* → -l; libdir → -L (+ rpath native)
+        \\                          --object: link a .o/.a from .jogz obj/<target>/ (JOG-237)
         \\                          jog.mod require path| --module for deps
         \\  bindgen <header> [-o OUT] [--prefix P] [--link LIB] [-I DIR]... [-D MACRO]...
         \\                          generate Jog extern bindings via libclang

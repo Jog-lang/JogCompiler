@@ -299,6 +299,8 @@ pub fn main() !void {
         var target: link.Target = .native;
         var libdirs: std.ArrayListUnmanaged([]const u8) = .{};
         defer libdirs.deinit(allocator);
+        var objects: std.ArrayListUnmanaged([]const u8) = .{};
+        defer objects.deinit(allocator);
         var modules: std.ArrayListUnmanaged(driver.ModuleMapping) = .{};
         defer {
             for (modules.items) |m| {
@@ -319,6 +321,14 @@ pub fn main() !void {
                 keep_c = true;
             } else if (std.mem.eql(u8, a, "--race")) {
                 race = true;
+            } else if (std.mem.eql(u8, a, "--object")) {
+                const p = args.next() orelse {
+                    try stderr.writeAll("build: --object needs a path\n");
+                    std.process.exit(2);
+                };
+                try objects.append(allocator, p);
+            } else if (std.mem.startsWith(u8, a, "--object=")) {
+                try objects.append(allocator, a["--object=".len..]);
             } else if (std.mem.eql(u8, a, "--target")) {
                 const t = args.next() orelse {
                     try stderr.writeAll("build: --target needs wasm32-emscripten\n");
@@ -384,6 +394,7 @@ pub fn main() !void {
             .race = race,
             .target = target,
             .cli_libdirs = libdirs.items,
+            .cli_objects = objects.items,
             .modules = modules.items,
         }, stdout);
         return;
