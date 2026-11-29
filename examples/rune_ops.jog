@@ -1,0 +1,49 @@
+// JOG-241: `rune` in core — equality / ordering and `as rune` casts.
+
+fn main() {
+    val a: rune = 'A' as rune
+    val b: rune = 65 as rune
+    val c: rune = 'B' as rune
+
+    if a == b {
+        print("eq ok\n")
+    } else {
+        panic("eq fail\n")
+    }
+    if a != c {
+        print("neq ok\n")
+    } else {
+        panic("neq fail\n")
+    }
+    if a < c {
+        print("lt ok\n")
+    } else {
+        panic("lt fail\n")
+    }
+    if c > a {
+        print("gt ok\n")
+    } else {
+        panic("gt fail\n")
+    }
+    if a <= b {
+        print("le ok\n")
+    } else {
+        panic("le fail\n")
+    }
+    if c >= a {
+        print("ge ok\n")
+    } else {
+        panic("ge fail\n")
+    }
+
+    // UTF-8 decode smoke: U+00E9 and replacement character.
+    val eacute: rune = 0xE9 as rune
+    val bad: rune = 0xFFFD as rune
+    if eacute < bad {
+        print("unicode order ok\n")
+    } else {
+        panic("unicode order fail\n")
+    }
+
+    print("rune ops ok\n")
+}
