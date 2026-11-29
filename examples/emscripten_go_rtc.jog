@@ -1,4 +1,5 @@
-// wasm32-emscripten: go run-to-completion (no yield). Bands must not yield.
+// wasm32-emscripten: go run-to-completion (JOG-239). Bands must not yield —
+// stackful yield waits on Wasm stack-switching / JSPI (Asyncify ruled out).
 // Build: jog build examples/emscripten_go_rtc.jog --target wasm32-emscripten -o out/go_rtc.html
 // Node:  node out/go_rtc.js   → a\nb\ndone\n
 

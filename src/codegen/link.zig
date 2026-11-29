@@ -161,6 +161,9 @@ fn buildEmscripten(
     var argv: std.ArrayListUnmanaged([]const u8) = .{};
     defer argv.deinit(allocator);
     try argv.append(allocator, emcc);
+    // JOG-239: do not pass -sASYNCIFY (ruled out), -sUSE_PTHREADS, or
+    // -sSHARED_MEMORY here. Stackful yield waits on stack-switching/JSPI;
+    // pthreads need COOP/COEP and are a separate deferred track.
     try argv.appendSlice(allocator, &.{
         "-O2",
         "-o",

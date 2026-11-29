@@ -64,14 +64,15 @@ zig build
 
 Rare single-`tid` under light load on gate-2 pool demos is valid. Treat hangs / lost wakeups as failures.
 
-## wasm32-emscripten
+## wasm32-emscripten (JOG-239)
 
 No x86_64 stack switch / `clone` workers. `runtime/emscripten/jogrt.c`:
 
 - `go` / `spawn` — **run-to-completion** on the current stack (`fn(arg)` then return). Serial; correct for non-yielding band workers.
-- `yield` / stackful park — still **abort**. Full cooperative M:N needs Asyncify, JSPI, or Wasm stack-switching.
-- `dispatcher_*` — opaque non-null handles; no OS threads / steal.
+- `yield` / stackful park — **abort**. Target for stackful suspend: **Wasm stack-switching and/or browser JSPI**. **Asyncify is ruled out** (do not add Binaryen Asyncify to the emcc line).
+- `dispatcher_*` — opaque non-null handles; no OS threads / steal. Emscripten pthreads / `-sUSE_PTHREADS` / SharedArrayBuffer are a **separate deferred** track (need COOP/COEP headers); they must not fake Jog M:N.
 - Example: `examples/emscripten_go_rtc.jog`.
+- Design: JogDocs `design/language/WasmConcurrency.md`.
 
 ## Structured concurrency (JOG-222 + JOG-242)
 
@@ -94,7 +95,7 @@ Runtime: `runtime/jogrt_scope.c` + `runtime/jogrt_chan.c` (BSS pools, freestandi
 
 - **M:N work-stealing** — landed (gates 2–4 + Chase-Lev). Default ambient Dispatcher is `dispatcher_pool`; use `dispatcher_single` for tests.
 - **`@threadLocal` globals** — landed for package `var` (scalar). Backed by a per-worker replica table, not ELF `%fs` TLS (runtime already owns GS; freestanding `clone` workers have no libc TLS init).
-- **Still out:** ELF/`__thread` interop for C libraries that expect true TLS on Jog-created workers; `@blocking` / `@systemStack`; defaulting the primary pool without an explicit `dispatcher_pool` call; wasm M:N / stackful yield.
+- **Still out:** ELF/`__thread` interop for C libraries that expect true TLS on Jog-created workers; `@blocking` / `@systemStack`; defaulting the primary pool without an explicit `dispatcher_pool` call. Wasm stackful yield: design decided (JOG-239) — JSPI/stack-switching, not Asyncify; RTC until wired.
 
 ## Debug race detector (JOG-233, first slice)
 
@@ -122,5 +123,5 @@ Runtime: `runtime/jogrt_scope.c` + `runtime/jogrt_chan.c` (BSS pools, freestandi
 - Fixed max 32 coro slots, 16 workers, 4 Dispatcher pools; stacks via `mmap` (not charged to `alloc`).
 - Chase-Lev arrays are fixed-capacity (no grow); full queue panics.
 - IO pool shrink-beyond-min is deferred (grow only for now).
-- Freestanding linux x64 only (emscripten: RTC `go` + Chan/select stubs; stackful park still aborts).
+- Freestanding linux x64 only (emscripten: RTC `go` + Chan/select stubs; stackful park still aborts — JOG-239 leftovers).
 - `@threadLocal` on `val` / multi-quad `object` / C `__thread` bridging not wired.
