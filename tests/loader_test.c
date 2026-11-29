@@ -996,7 +996,10 @@ static void test_manifest_v2(void) {
          "jog.mod:2:8: error: jog.mod: unknown target 'unknown'; expected windows, linux, macos, or emscripten"},
         {"module m\nsource x\n", "jog.mod:2:1: error: jog.mod: 'source' is reserved"},
         {"module m\nreplace a ../a\n", "jog.mod:2:1: error: jog.mod: 'replace' is reserved"},
-        {"module m\nconfig debug\n", "jog.mod:2:1: error: jog.mod: 'config' is reserved"},
+        {"module m\nconfig debug\nlink.release m\n", "jog.mod:3:6: error: jog.mod: unknown config 'release'"},
+        {"module m\nconfig debug\nconfig release\n", "jog.mod:3:1: error: jog.mod: duplicate config declaration"},
+        {"module m\nconfig windows\n",
+         "jog.mod:2:8: error: jog.mod: config name 'windows' collides with a link/libdir OS target"},
         {"module m\nrequire.debug a 1.0.0\n", "jog.mod:2:1: error: jog.mod: 'require.debug' is reserved"},
         {"module m\ninclude assets\n", "jog.mod:2:1: error: jog.mod: 'include' is reserved"},
         {"module m\nexclude out\n", "jog.mod:2:1: error: jog.mod: 'exclude' is reserved"},
@@ -1060,6 +1063,13 @@ static void test_manifest_v2(void) {
     CHECK(load_manifest(&h, 1, "module m\nlink SDL3\nlink m\n", 0));
     CHECK(!h.program.is_library);
     CHECK(h.program.link_lib_count == 2);
+    close_harness(&h);
+
+    /* config + link.debug: seed skips the config selector; untargeted link stays. */
+    CHECK(open_harness(&h));
+    CHECK(load_manifest(&h, 0, "module m\nconfig debug release\nlink m\nlink.debug d\nlibdir.debug ./d\n", 0));
+    CHECK(h.program.link_lib_count == 1);
+    CHECK(h.program.link_libs[0] && strcmp(h.program.link_libs[0], "m") == 0);
     close_harness(&h);
 
     for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
