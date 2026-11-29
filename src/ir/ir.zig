@@ -165,6 +165,8 @@ pub const Program = struct {
     link_libs: [][]const u8,
     /// `-L` / rpath dirs from CLI `--libdir` / jog.mod libdir.* lines.
     libdirs: [][]const u8,
+    /// Extra object / static-lib paths from CLI `--object` (JOG-237 .jogz obj/).
+    extra_objects: [][]const u8 = &.{},
     arena: std.heap.ArenaAllocator,
 
     pub fn deinit(self: *Program) void {

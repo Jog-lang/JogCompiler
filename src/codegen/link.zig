@@ -105,6 +105,11 @@ fn buildNative(
         try owned_flags.append(allocator, flag);
         try argv.append(allocator, flag);
     }
+    for (program.extra_objects) |obj| {
+        const abs = try absPath(allocator, obj);
+        try owned_flags.append(allocator, abs);
+        try argv.append(allocator, abs);
+    }
 
     try runTool(allocator, argv.items, writer);
     if (!keep_asm) {
@@ -187,6 +192,11 @@ fn buildEmscripten(
         const flag = try std.fmt.allocPrint(allocator, "-l{s}", .{lib});
         try owned_flags.append(allocator, flag);
         try argv.append(allocator, flag);
+    }
+    for (program.extra_objects) |obj| {
+        const abs = try absPath(allocator, obj);
+        try owned_flags.append(allocator, abs);
+        try argv.append(allocator, abs);
     }
 
     try runTool(allocator, argv.items, writer);

@@ -4,3 +4,4 @@ out/
 *.o
 *.obj
 zig-out-small/
+examples/precompiled_obj/*.o
