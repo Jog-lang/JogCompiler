@@ -2334,7 +2334,8 @@ fn metaForTypeExpr(a: std.mem.Allocator, te: *ast.TypeExpr, structs: *std.String
 }
 
 fn isBuiltinScalar(name: []const u8) bool {
-    const builtins = [_][]const u8{ "byte", "u8", "bool", "u16", "u32", "u64", "i32", "i64", "f32", "f64", "error", "usize", "str", "bytes", "void", "Dispatcher" };
+    // `rune` is core `type rune: u32` (JOG-241); IR treats it as a u32-shaped scalar.
+    const builtins = [_][]const u8{ "byte", "u8", "bool", "u16", "u32", "u64", "i32", "i64", "f32", "f64", "error", "usize", "str", "bytes", "void", "Dispatcher", "rune" };
     for (builtins) |b| if (std.mem.eql(u8, name, b)) return true;
     return false;
 }

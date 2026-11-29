@@ -39,6 +39,15 @@ type bool: byte
 
 type rune: u32
 
+// Relational ops for Unicode scalar values (JOG-241). Arithmetic / bitwise stay
+// on `u32` via `as u32` — runes are compared and ordered, not treated as bitfields.
+fn rune.op==(o: rune): bool = @eq(self, o)
+fn rune.op!=(o: rune): bool = @ne(self, o)
+fn rune.op<(o: rune): bool = @lt(self, o)
+fn rune.op<=(o: rune): bool = @le(self, o)
+fn rune.op>(o: rune): bool = @gt(self, o)
+fn rune.op>=(o: rune): bool = @ge(self, o)
+
 type bytes = []byte
 type str: []const byte
 
