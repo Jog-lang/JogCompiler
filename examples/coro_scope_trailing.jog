@@ -1,0 +1,18 @@
+// JOG-244: trailing-lambda scope() { } — same join semantics as keyword scope { }.
+
+fn main() {
+    dispatcher_single()
+    var x: i64 = 0
+    scope() {
+        go {
+            x = 41
+            yield()
+            x = x + 1
+        }
+    }
+    if x == 42 {
+        print("ok\n")
+    } else {
+        print("bad\n")
+    }
+}

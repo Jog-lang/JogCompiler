@@ -363,7 +363,7 @@ pub const Expr = union(enum) {
     go_block: GoBlock,
     /// `go f(x)` / `go expr` — launch evaluating expr in the child (JOG-242).
     go_expr: *Expr,
-    /// `scope { … }` — structured-concurrency block (JOG-222). Trailing-lambda `scope()` waits on JOG-221.
+    /// `scope { … }` / trailing-lambda `scope() { … }` — structured-concurrency block (JOG-222 / JOG-244).
     scope_block: ScopeBlock,
     /// `select { … }` — register cases and wait (JOG-242). Cases are `recv`/`send`/`timeout`/`default` calls.
     select_block: SelectBlock,
@@ -381,7 +381,7 @@ pub const GoBlock = struct {
     body: *Block,
 };
 
-/// `scope { stmts }` — enter a child Scope, run body, join children, leave.
+/// `scope { stmts }` / `scope() { stmts }` — enter a child Scope, run body, join children, leave.
 pub const ScopeBlock = struct {
     body: *Block,
 };

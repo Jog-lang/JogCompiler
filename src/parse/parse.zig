@@ -1906,7 +1906,8 @@ pub const Parser = struct {
                     e.* = .{ .go_expr = inner };
                     return e;
                 }
-                // JOG-222: `scope { … }` (trailing-lambda `scope()` waits on JOG-221).
+                // JOG-222 / JOG-244: `scope { … }` keyword form. Trailing-lambda
+                // `scope() { … }` is sugared in `attachTrailing` to the same AST.
                 if (std.mem.eql(u8, name, "scope") and self.tok.kind == .lbrace) {
                     const body = try self.parseBlock();
                     e.* = .{ .scope_block = .{ .body = body } };
@@ -2374,6 +2375,20 @@ pub const Parser = struct {
 
     /// Attach `{ [params ->] stmts }` as the last argument of a call (creating a call if needed).
     fn attachTrailing(self: *Parser, node: *ast.Expr) ParseError!*ast.Expr {
+        // JOG-244: empty `scope()` + same-line trailing `{ … }` is the spec std form
+        // (JogDocs design/language/Coroutines). Sugar to `scope_block` (same as keyword
+        // `scope { }`) so check/IR stay unchanged; do not build a real lambda/`it` call.
+        if (node.* == .call and
+            node.call.callee.* == .ident and
+            std.mem.eql(u8, node.call.callee.ident, "scope") and
+            node.call.args.len == 0 and
+            node.call.with_args.len == 0 and
+            node.call.type_args.len == 0)
+        {
+            const body = try self.parseBlock();
+            node.* = .{ .scope_block = .{ .body = body } };
+            return node;
+        }
         const lam = try self.parseTrailingLambda();
         if (node.* == .call) {
             var args: std.ArrayListUnmanaged(*ast.Expr) = .{};
@@ -2577,6 +2592,28 @@ test "parse scope and go blocks" {
     try std.testing.expect(sb.body.stmts[0].expr.* == .go_block);
     try std.testing.expect(sb.body.stmts[1].expr.* == .go_block);
     try std.testing.expect(sb.body.stmts[1].expr.go_block.with_args.len == 1);
+}
+
+test "parse trailing-lambda scope()" {
+    const src =
+        \\fn main() {
+        \\    scope() {
+        \\        go {
+        \\            print("x\n")
+        \\        }
+        \\    }
+        \\}
+    ;
+    var file = try Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    try std.testing.expect(file.decls.len == 1);
+    const body = file.decls[0].fn_decl.body.?;
+    try std.testing.expect(body.stmts.len == 1);
+    try std.testing.expect(body.stmts[0] == .expr);
+    try std.testing.expect(body.stmts[0].expr.* == .scope_block);
+    const sb = body.stmts[0].expr.scope_block;
+    try std.testing.expect(sb.body.stmts.len == 1);
+    try std.testing.expect(sb.body.stmts[0].expr.* == .go_block);
 }
 
 test "parse enum payload variants" {
