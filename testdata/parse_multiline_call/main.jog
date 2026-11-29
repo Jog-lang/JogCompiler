@@ -1,0 +1,15 @@
+// Regression: named-arg lookahead must not drop '(' bracket state (SEP mid-call).
+var a1: f64 = 0.0
+var a2: f64 = 0.0
+fn add2(a: f64, b: f64): f64 {
+    return a + b
+}
+fn call(): f64 {
+    return add2(
+        a1,
+        a2
+    )
+}
+fn main() {
+    print("ok\n")
+}
