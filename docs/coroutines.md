@@ -77,7 +77,7 @@ No x86_64 stack switch / `clone` workers. `runtime/emscripten/jogrt.c`:
 
 | Form | Notes |
 |---|---|
-| `scope { … }` | Enter a child Scope, run the body, join children (yield-loop), leave. |
+| `scope { … }` / `scope() { … }` | Enter a child Scope, run the body, join children (yield-loop), leave. Trailing-lambda form (JOG-244) sugars to the same AST as the keyword block. |
 | `go { … }` / `go with (…) { … }` | Block launch; captures parent locals by address. Registers with the current Scope via `jogrt_scope_go`. Returns a `Task` (coro id). |
 | `go <expr>` | Expression form → synthetic `go { return <expr> }` (e.g. `go answer()`). |
 | `go(fn, arg)` | Direct enqueue API (Dispatcher demos). Prefer `go { }` / `go expr` for Task/join. |
@@ -88,7 +88,7 @@ No x86_64 stack switch / `clone` workers. `runtime/emscripten/jogrt.c`:
 | `select { … }` | Cases: `recv(ch) { v -> }`, `send(ch, v) { }`, `timeout(ms) { }`, `default { }`. |
 | `sleep(ms)` | Coro-parking sleep (returns `error?` / null). Distinct from worker-blocking `sleep_ms`. |
 
-Runtime: `runtime/jogrt_scope.c` + `runtime/jogrt_chan.c` (BSS pools, freestanding, park/unpark; cid 0 yield-spins). Examples: `coro_scope_go`, `coro_scope_capture`, `coro_chan`, `coro_chan_for`, `coro_select`, `coro_task_join`, `coro_cancel`.
+Runtime: `runtime/jogrt_scope.c` + `runtime/jogrt_chan.c` (BSS pools, freestanding, park/unpark; cid 0 yield-spins). Examples: `coro_scope_go`, `coro_scope_capture`, `coro_scope_trailing`, `coro_chan`, `coro_chan_for`, `coro_select`, `coro_task_join`, `coro_cancel`.
 
 ## Multithreading status (JOG-227 / OpenQuestions After V1)
 
@@ -116,7 +116,6 @@ Runtime: `runtime/jogrt_scope.c` + `runtime/jogrt_chan.c` (BSS pools, freestandi
 
 ## Limits (not in this step)
 
-- Trailing-lambda `scope() { }` (spec std form) is not wired — use `scope { }` keyword block. Lambdas landed (JOG-221 / #62); binding `scope` as a callable remains.
 - `go(fn, arg)` SEGV under `dispatcher_single` + `coro_drain` is pre-existing on current `v2` tip in some environments (`examples/coro_yield.jog`); `go { }` path is green.
 - Chan/select parking is cooperative (no multi-worker locks beyond the coro runtime); heavy cross-worker Chan stress is unproven.
 - Fixed max 32 coro slots, 16 workers, 4 Dispatcher pools; stacks via `mmap` (not charged to `alloc`).
