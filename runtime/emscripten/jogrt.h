@@ -26,7 +26,8 @@ void jogrt_host_run_loop(int64_t (*tick)(void));
 void jog_host_run_loop(int64_t (*tick)(void));
 
 /* go/spawn: run-to-completion on the current stack (no stackful switch).
-   yield() still aborts — full M:N needs Asyncify/JSPI/stack-switching. */
+   yield() aborts until Wasm stack-switching / browser JSPI is wired (JOG-239).
+   Asyncify is ruled out; Emscripten pthreads are a separate deferred track. */
 void jogrt_spawn(void *fn, void *arg);
 void jogrt_dispatcher_stub(void);
 int64_t jogrt_go(void *fn, void *arg);

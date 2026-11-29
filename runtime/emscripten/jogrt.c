@@ -99,8 +99,11 @@ void *jogrt_ret_alloc(int64_t nbytes) {
 }
 
 static void jogrt_coro_unsupported(const char *what) {
-    char buf[128];
-    int n = snprintf(buf, sizeof buf, "panic: wasm32-emscripten has no %s\n", what);
+    char buf[192];
+    int n = snprintf(buf, sizeof buf,
+                     "panic: wasm32-emscripten has no %s "
+                     "(needs Wasm stack-switching or JSPI; Asyncify ruled out)\n",
+                     what);
     if (n < 0) n = 0;
     jogrt_panic(buf, n);
 }
@@ -109,7 +112,8 @@ static void jogrt_coro_unsupported(const char *what) {
 typedef int64_t (*jogrt_go_fn)(int64_t);
 
 /* Run-to-completion on the current stack: no stackful switch / steal.
-   Enough for non-yielding band workers (raycaster). yield() still aborts. */
+   Enough for non-yielding band workers (raycaster). yield() aborts until
+   stack-switching/JSPI (JOG-239). Do not wire Binaryen Asyncify here. */
 static void jogrt_call_rtc(void *fn, void *arg) {
     if (fn == NULL) return;
     jogrt_go_fn f = (jogrt_go_fn)fn;
@@ -124,7 +128,9 @@ int64_t jogrt_go(void *fn, void *arg) {
     jogrt_call_rtc(fn, arg);
     return 0;
 }
-void jogrt_yield(void) { jogrt_coro_unsupported("yield / stackful coroutine switch"); }
+void jogrt_yield(void) {
+    jogrt_coro_unsupported("yield / stackful coroutine switch");
+}
 void jogrt_coro_drain(void) {}
 int64_t jogrt_coro_alive(void) { return 0; }
 int64_t jogrt_coro_id(void) { return 0; }
