@@ -1,0 +1,174 @@
+// Package std.bytes. Explicit little- and big-endian integer pick/poke on
+// raw `*byte` buffers. Offsets are byte indices. Loads mask each byte
+// (`& 255`) so Jog byte loads that sign-extend into i64 stay correct.
+// Values are i64 with the low N bits used (Engine / SoA hot-path shape).
+// Design Types.md names `toBigEndian` and friends — those are the `_be`
+// writers below (host integer bits → fixed byte order at `off`).
+//
+// Float helpers use the Zig-v2 builtins `f32_bits` / `f32_from_bits`
+// (IEEE binary32 in an f64/i64 pair). There is no f64 bitcast helper yet.
+
+/**
+ * Store the low 16 bits of v little-endian at p[off..off+2).
+ */
+fn write_u16_le(p: *byte, off: i64, v: i64) {
+    p[off] = v & 255
+    p[off + 1] = (v >> 8) & 255
+}
+
+/**
+ * Load 2 little-endian bytes at p[off] as a non-negative i64 bit pattern.
+ */
+fn read_u16_le(p: *byte, off: i64): i64 {
+    val b0 = p[off] & 255
+    val b1 = p[off + 1] & 255
+    return b0 + (b1 << 8)
+}
+
+/**
+ * Store the low 32 bits of v little-endian at p[off..off+4).
+ */
+fn write_u32_le(p: *byte, off: i64, v: i64) {
+    p[off] = v & 255
+    p[off + 1] = (v >> 8) & 255
+    p[off + 2] = (v >> 16) & 255
+    p[off + 3] = (v >> 24) & 255
+}
+
+/**
+ * Load 4 little-endian bytes at p[off] as a non-negative i64 bit pattern.
+ */
+fn read_u32_le(p: *byte, off: i64): i64 {
+    val b0 = p[off] & 255
+    val b1 = p[off + 1] & 255
+    val b2 = p[off + 2] & 255
+    val b3 = p[off + 3] & 255
+    return b0 + (b1 << 8) + (b2 << 16) + (b3 << 24)
+}
+
+/**
+ * Store all 64 bits of v little-endian at p[off..off+8).
+ */
+fn write_u64_le(p: *byte, off: i64, v: i64) {
+    p[off] = v & 255
+    p[off + 1] = (v >> 8) & 255
+    p[off + 2] = (v >> 16) & 255
+    p[off + 3] = (v >> 24) & 255
+    p[off + 4] = (v >> 32) & 255
+    p[off + 5] = (v >> 40) & 255
+    p[off + 6] = (v >> 48) & 255
+    p[off + 7] = (v >> 56) & 255
+}
+
+/**
+ * Load 8 little-endian bytes at p[off] as an i64 bit pattern.
+ */
+fn read_u64_le(p: *byte, off: i64): i64 {
+    val b0 = p[off] & 255
+    val b1 = p[off + 1] & 255
+    val b2 = p[off + 2] & 255
+    val b3 = p[off + 3] & 255
+    val b4 = p[off + 4] & 255
+    val b5 = p[off + 5] & 255
+    val b6 = p[off + 6] & 255
+    val b7 = p[off + 7] & 255
+    return b0 + (b1 << 8) + (b2 << 16) + (b3 << 24) + (b4 << 32) + (b5 << 40) + (b6 << 48) + (b7 << 56)
+}
+
+/**
+ * Store the low 16 bits of v big-endian at p[off..off+2).
+ */
+fn write_u16_be(p: *byte, off: i64, v: i64) {
+    p[off] = (v >> 8) & 255
+    p[off + 1] = v & 255
+}
+
+/**
+ * Load 2 big-endian bytes at p[off] as a non-negative i64 bit pattern.
+ */
+fn read_u16_be(p: *byte, off: i64): i64 {
+    val b0 = p[off] & 255
+    val b1 = p[off + 1] & 255
+    return (b0 << 8) + b1
+}
+
+/**
+ * Store the low 32 bits of v big-endian at p[off..off+4).
+ */
+fn write_u32_be(p: *byte, off: i64, v: i64) {
+    p[off] = (v >> 24) & 255
+    p[off + 1] = (v >> 16) & 255
+    p[off + 2] = (v >> 8) & 255
+    p[off + 3] = v & 255
+}
+
+/**
+ * Load 4 big-endian bytes at p[off] as a non-negative i64 bit pattern.
+ */
+fn read_u32_be(p: *byte, off: i64): i64 {
+    val b0 = p[off] & 255
+    val b1 = p[off + 1] & 255
+    val b2 = p[off + 2] & 255
+    val b3 = p[off + 3] & 255
+    return (b0 << 24) + (b1 << 16) + (b2 << 8) + b3
+}
+
+/**
+ * Store all 64 bits of v big-endian at p[off..off+8).
+ */
+fn write_u64_be(p: *byte, off: i64, v: i64) {
+    p[off] = (v >> 56) & 255
+    p[off + 1] = (v >> 48) & 255
+    p[off + 2] = (v >> 40) & 255
+    p[off + 3] = (v >> 32) & 255
+    p[off + 4] = (v >> 24) & 255
+    p[off + 5] = (v >> 16) & 255
+    p[off + 6] = (v >> 8) & 255
+    p[off + 7] = v & 255
+}
+
+/**
+ * Load 8 big-endian bytes at p[off] as an i64 bit pattern.
+ */
+fn read_u64_be(p: *byte, off: i64): i64 {
+    val b0 = p[off] & 255
+    val b1 = p[off + 1] & 255
+    val b2 = p[off + 2] & 255
+    val b3 = p[off + 3] & 255
+    val b4 = p[off + 4] & 255
+    val b5 = p[off + 5] & 255
+    val b6 = p[off + 6] & 255
+    val b7 = p[off + 7] & 255
+    return (b0 << 56) + (b1 << 48) + (b2 << 40) + (b3 << 32) + (b4 << 24) + (b5 << 16) + (b6 << 8) + b7
+}
+
+// Types.md spelling: integer → big-endian byte layout helpers.
+fn to_big_endian_u16(v: i64): i64 {
+    return ((v & 255) << 8) + ((v >> 8) & 255)
+}
+
+fn to_big_endian_u32(v: i64): i64 {
+    return ((v & 255) << 24) + (((v >> 8) & 255) << 16) + (((v >> 16) & 255) << 8) + ((v >> 24) & 255)
+}
+
+fn to_little_endian_u16(v: i64): i64 {
+    return v & 65535
+}
+
+fn to_little_endian_u32(v: i64): i64 {
+    return v & 4294967295
+}
+
+/**
+ * Store v as IEEE-754 binary32 little-endian (via f32_bits).
+ */
+fn write_f32_le(p: *byte, off: i64, v: f64) {
+    write_u32_le(p, off, f32_bits(v) as i64)
+}
+
+/**
+ * Load IEEE-754 binary32 little-endian and promote to f64 (via f32_from_bits).
+ */
+fn read_f32_le(p: *byte, off: i64): f64 {
+    return f32_from_bits(read_u32_le(p, off))
+}

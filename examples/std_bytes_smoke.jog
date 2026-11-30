@@ -1,0 +1,20 @@
+// std.bytes smoke: LE poke/peek + f32_le round-trip.
+import std.bytes
+
+fn main() {
+    var raw: [8]byte
+    val p = &raw
+    write_u32_le(p, 0, 0xAABBCCDD)
+    if (read_u32_le(p, 0) != 0xAABBCCDD) {
+        panic("u32_le BAD\n")
+    }
+    write_u64_le(p, 0, 0x0102030405060708)
+    if (read_u64_le(p, 0) != 0x0102030405060708) {
+        panic("u64_le BAD\n")
+    }
+    write_f32_le(p, 0, 2.0)
+    if (read_f32_le(p, 0) != 2.0) {
+        panic("f32_le BAD\n")
+    }
+    print("std.bytes smoke ok\n")
+}

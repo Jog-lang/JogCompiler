@@ -1,0 +1,44 @@
+// Package bytes tests — LE/BE pick/poke and f32 helpers. Same package as
+// bytes.jog, so no `import std.bytes`. Avoid expectPanic (stubbed on v2).
+
+import std.testing
+
+@test
+fn leRoundTrip() with (t: testing.Testing) {
+    var raw: [16]byte
+    val p = &raw
+    write_u16_le(p, 0, 0xBEEF)
+    t.expect(read_u16_le(p, 0) == 0xBEEF)
+    write_u32_le(p, 2, 0x12345678)
+    t.expect(read_u32_le(p, 2) == 0x12345678)
+    write_u64_le(p, 0, 0x0102030405060708)
+    t.expect(read_u64_le(p, 0) == 0x0102030405060708)
+    // High byte set — sign-extended loads must still mask.
+    write_u32_le(p, 0, 0xFF00FF00)
+    t.expect(read_u32_le(p, 0) == 0xFF00FF00)
+}
+
+@test
+fn beRoundTripAndSwap() with (t: testing.Testing) {
+    var raw: [8]byte
+    val p = &raw
+    write_u16_be(p, 0, 0xBEEF)
+    t.expect(p[0] == 0xBE)
+    t.expect(p[1] == 0xEF)
+    t.expect(read_u16_be(p, 0) == 0xBEEF)
+    write_u32_be(p, 0, 0x12345678)
+    t.expect(read_u32_be(p, 0) == 0x12345678)
+    t.expect(to_big_endian_u16(0xBEEF) == 0xEFBE)
+    t.expect(to_big_endian_u32(0x12345678) == 0x78563412)
+}
+
+@test
+fn f32LeBits() with (t: testing.Testing) {
+    var raw: [4]byte
+    val p = &raw
+    write_f32_le(p, 0, 2.0)
+    t.expect(read_u32_le(p, 0) == 1073741824)
+    t.expect(read_f32_le(p, 0) == 2.0)
+    write_f32_le(p, 0, 0.0 - 0.5)
+    t.expect(read_f32_le(p, 0) == (0.0 - 0.5))
+}
