@@ -1,0 +1,34 @@
+// JOG-267: package-level `var g: Struct` field load/store + multi-quad storage.
+// Also covers `var gp: *Struct` field access via package pointer.
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+struct Pair {
+    a: i64
+    b: i64
+    c: i64
+}
+
+var g: Point
+var p: Pair
+var heap: Point
+var gp: *Point = null
+
+fn main() {
+    g.x = 10
+    g.y = 20
+    p.a = 1
+    p.b = 2
+    p.c = 3
+    heap.x = 7
+    heap.y = 8
+    gp = &heap
+    if (g.x == 10 && g.y == 20 && p.a == 1 && p.b == 2 && p.c == 3 && gp.x == 7 && gp.y == 8) {
+        print("struct global ok\n")
+    } else {
+        panic("struct global fail\n")
+    }
+}

@@ -140,10 +140,12 @@ pub const Global = struct {
     mutable: bool,
     init_bits: i64 = 0,
     is_float: bool = false,
-    /// Number of 8-byte slots in static storage (1 for scalar `var`; field count for `object`).
+    /// Number of 8-byte slots in static storage (1 for scalar `var`; layout size for `object` / value struct).
     nquads: u32 = 1,
     /// `object Name` singleton — loads of the bare name use `gaddr`.
     is_object: bool = false,
+    /// Package `var g: Struct` (value, not `*Struct`) — multi-slot storage; bare name is `gaddr`.
+    is_struct_value: bool = false,
     /// Package `var x: *byte` (or `*u8`) — index with stride 1 / upward addr like locals.
     is_raw_byte_ptr: bool = false,
     /// Package `var x: SomeIface` — one-word ptr-to-fat; recover `iface_ptr` meta at use sites.
@@ -575,6 +577,8 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
                 var bits: i64 = 0;
                 var is_float = false;
                 var is_raw_byte_ptr = false;
+                var is_struct_value = false;
+                var nquads: u32 = 1;
                 var iface_type_name: []const u8 = "";
                 var type_name: []const u8 = "";
                 var addr_of_global: ?u32 = null;
@@ -611,8 +615,19 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
                     if (sm.kind == .iface_ptr and sm.type_name.len > 0) {
                         iface_type_name = try a.dupe(u8, sm.type_name);
                     }
-                    const leaf = typeExprName(te);
-                    if (leaf.len > 0) type_name = try a.dupe(u8, leaf);
+                    // Value struct / slice header: multi-slot static storage (like `object`).
+                    if (sm.kind == .struct_ptr and sm.type_name.len > 0) {
+                        const leaf = typeNameLeaf(sm.type_name);
+                        if (structs.contains(leaf) or std.mem.eql(u8, leaf, "str") or std.mem.eql(u8, leaf, "bytes")) {
+                            is_struct_value = true;
+                            type_name = try a.dupe(u8, leaf);
+                            nquads = try structValueNquads(a, &structs, leaf);
+                        }
+                    }
+                    if (type_name.len == 0) {
+                        const leaf = typeExprName(te);
+                        if (leaf.len > 0) type_name = try a.dupe(u8, leaf);
+                    }
                 }
                 if (!gd.mutable) {
                     if (addr_of_global) |gi| {
@@ -629,6 +644,8 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
                         .mutable = true,
                         .init_bits = bits,
                         .is_float = is_float,
+                        .nquads = nquads,
+                        .is_struct_value = is_struct_value,
                         .is_raw_byte_ptr = is_raw_byte_ptr,
                         .iface_type_name = iface_type_name,
                         .type_name = type_name,
@@ -2145,6 +2162,46 @@ fn layoutStructName(
     return type_name;
 }
 
+/// Static storage quads for a package `var g: Struct` / `str` / `bytes` (no full Ctx yet).
+fn structValueNquads(
+    a: std.mem.Allocator,
+    structs: *std.StringHashMapUnmanaged(StructInfo),
+    type_name: []const u8,
+) !u32 {
+    const layout = try layoutStructName(a, structs, type_name);
+    const sd = structs.get(layout) orelse return 1;
+    var total: i64 = 0;
+    for (sd.fields) |f| {
+        total += topLevelFieldSlotBytes(structs, f.ty);
+    }
+    if (total <= 0) return 1;
+    return @intCast(@divTrunc(total + 7, 8));
+}
+
+fn topLevelFieldSlotBytes(structs: *std.StringHashMapUnmanaged(StructInfo), te: *ast.TypeExpr) i64 {
+    return switch (te.*) {
+        .name => |n| blk: {
+            const leaf = typeNameLeaf(n);
+            if (std.mem.eql(u8, leaf, "str") or std.mem.eql(u8, leaf, "bytes")) break :blk 16;
+            if (structs.get(leaf)) |sd| {
+                var t: i64 = 0;
+                for (sd.fields) |f| t += topLevelFieldSlotBytes(structs, f.ty);
+                break :blk if (t == 0) @as(i64, 8) else t;
+            }
+            break :blk 8;
+        },
+        .named_app => 8, // generic instance size resolved later; one word placeholder
+        .optional, .pointer, .pointer_const => 8,
+        .slice_view => 16,
+        .tuple => |elems| blk: {
+            var t: i64 = 0;
+            for (elems) |e| t += topLevelFieldSlotBytes(structs, e);
+            break :blk if (t == 0) @as(i64, 8) else t;
+        },
+        else => 8,
+    };
+}
+
 fn layoutStructInfo(
     a: std.mem.Allocator,
     structs: *std.StringHashMapUnmanaged(StructInfo),
@@ -2953,6 +3010,12 @@ fn inferMetaFromExpr(ctx: *Ctx, e: *ast.Expr) ?SlotMeta {
                         return .{ .kind = .raw_ptr, .type_name = "byte", .elem_size = 1 };
                     if (ctx.globals[gi].iface_type_name.len > 0)
                         return .{ .kind = .iface_ptr, .type_name = ctx.globals[gi].iface_type_name };
+                    // Package `var g: Struct` — value aggregate (addressable multi-slot).
+                    if (ctx.globals[gi].is_struct_value and ctx.globals[gi].type_name.len > 0)
+                        return .{ .kind = .struct_ptr, .type_name = ctx.globals[gi].type_name };
+                    // Package `var g: *Struct` — type_name is the pointee leaf.
+                    if (ctx.globals[gi].type_name.len > 0 and ctx.structs.contains(ctx.globals[gi].type_name))
+                        return .{ .kind = .raw_ptr, .type_name = ctx.globals[gi].type_name, .elem_size = 8 };
                     if (ctx.globals[gi].is_float)
                         return .{ .kind = .scalar, .type_name = "f64" };
                 }
@@ -3948,7 +4011,12 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             }
             if (ctx.global_map.get(name)) |gi| {
                 const d = try ctx.fresh();
-                try ctx.emit(.{ .op = .gload, .dst = d, .aux = @intCast(gi) });
+                // Value struct package var: same as object — address of multi-slot storage.
+                if (gi < ctx.globals.len and ctx.globals[gi].is_struct_value) {
+                    try ctx.emit(.{ .op = .gaddr, .dst = d, .aux = @intCast(gi) });
+                } else {
+                    try ctx.emit(.{ .op = .gload, .dst = d, .aux = @intCast(gi) });
+                }
                 return d;
             }
             // function address — fat pointer `{code, env=null}` for iface_fn values
@@ -4497,7 +4565,11 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                     }
                     if (ctx.global_map.get(f.name)) |gi| {
                         const d = try ctx.fresh();
-                        try ctx.emit(.{ .op = .gload, .dst = d, .aux = @intCast(gi) });
+                        if (gi < ctx.globals.len and ctx.globals[gi].is_struct_value) {
+                            try ctx.emit(.{ .op = .gaddr, .dst = d, .aux = @intCast(gi) });
+                        } else {
+                            try ctx.emit(.{ .op = .gload, .dst = d, .aux = @intCast(gi) });
+                        }
                         return d;
                     }
                     if (ctx.callee_map.get(f.name)) |cid| {
