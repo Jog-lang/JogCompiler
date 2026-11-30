@@ -75,6 +75,11 @@ fn read_all(path: str): (bytes, error?) with (a: mem.Allocator) {
     return io.read_all(path)
 }
 
+// Into an existing buffer, from io.read_into. No allocation.
+fn read_into(path: str, dest: *byte, cap: usize): (usize, error?) {
+    return io.read_into(path, dest, cap)
+}
+
 // Creates or replaces the file, through io.write_all. ErrNotFound means
 // a parent path is missing. ErrIO means another write failed.
 fn write_all(path: str, data: bytes): error? {

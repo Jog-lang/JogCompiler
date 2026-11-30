@@ -133,6 +133,27 @@ fn read_all(path: str): (bytes, error?) with (a: mem.Allocator) {
     return acc, null
 }
 
+// Reads up to `cap` bytes from path into an existing buffer at `dest`.
+// Returns (n, null) on success (n may be 0 for an empty file). ErrNotFound
+// when the path is missing; ErrIO on any other open/read/close failure
+// (n is then 0). Does not allocate. Path must be under 4096 bytes.
+// Prefer this over rolling a local fopen/fread/fclose when the caller
+// already owns a bump or fixed buffer (Engine asset loads).
+fn read_into(path: str, dest: *byte, cap: usize): (usize, error?) {
+    if dest == null || cap == 0 {
+        return 0, errors.ErrIO
+    }
+    val (file, open_err) = open_file(path, c"rb")
+    if open_err != null {
+        return 0, open_err
+    }
+    val n = c.fread(dest as *void, 1, cap, file!!)
+    if c.fclose(file!!) != 0 {
+        return 0, errors.ErrIO
+    }
+    return n, null
+}
+
 // Creates or replaces the file. ErrNotFound means a parent path is
 // missing. ErrIO means some other open, write, or close failed.
 fn write_all(path: str, data: bytes): error? {
