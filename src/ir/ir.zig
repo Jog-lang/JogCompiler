@@ -35,6 +35,9 @@ pub const Op = enum {
     /// Unsigned comparisons (u64 magnitudes ≥ 2^63).
     ult,
     ule,
+    /// IEEE f64 ordered compares (must not reuse integer lt/le — neg bit patterns reverse).
+    flt,
+    fle,
     and_op,
     or_op,
     bit_and,
@@ -43,6 +46,8 @@ pub const Op = enum {
     shl,
     shr,
     neg,
+    /// IEEE f64 negate (XOR sign bit); integer `neg` corrupts float payloads.
+    fneg,
     bit_not,
     load,
     store,
@@ -4102,10 +4107,30 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                         try ctx.emit(.{ .op = if (b.op == .eq) .eq else .ne, .dst = d, .src0 = l, .src1 = r });
                     }
                 },
-                .lt => try ctx.emit(.{ .op = if (use_unsigned) .ult else .lt, .dst = d, .src0 = l, .src1 = r }),
-                .gt => try ctx.emit(.{ .op = if (use_unsigned) .ult else .lt, .dst = d, .src0 = r, .src1 = l }),
-                .lte => try ctx.emit(.{ .op = if (use_unsigned) .ule else .le, .dst = d, .src0 = l, .src1 = r }),
-                .gte => try ctx.emit(.{ .op = if (use_unsigned) .ule else .le, .dst = d, .src0 = r, .src1 = l }),
+                .lt => try ctx.emit(.{
+                    .op = if (use_float) .flt else if (use_unsigned) .ult else .lt,
+                    .dst = d,
+                    .src0 = l,
+                    .src1 = r,
+                }),
+                .gt => try ctx.emit(.{
+                    .op = if (use_float) .flt else if (use_unsigned) .ult else .lt,
+                    .dst = d,
+                    .src0 = r,
+                    .src1 = l,
+                }),
+                .lte => try ctx.emit(.{
+                    .op = if (use_float) .fle else if (use_unsigned) .ule else .le,
+                    .dst = d,
+                    .src0 = l,
+                    .src1 = r,
+                }),
+                .gte => try ctx.emit(.{
+                    .op = if (use_float) .fle else if (use_unsigned) .ule else .le,
+                    .dst = d,
+                    .src0 = r,
+                    .src1 = l,
+                }),
                 .bit_and => try ctx.emit(.{ .op = .bit_and, .dst = d, .src0 = l, .src1 = r }),
                 .bit_or => try ctx.emit(.{ .op = .bit_or, .dst = d, .src0 = l, .src1 = r }),
                 .bit_xor => try ctx.emit(.{ .op = .bit_xor, .dst = d, .src0 = l, .src1 = r }),
@@ -4165,7 +4190,11 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             const v = try lowerExpr(ctx, u.expr);
             const d = try ctx.fresh();
             switch (u.op) {
-                .neg => try ctx.emit(.{ .op = .neg, .dst = d, .src0 = v }),
+                .neg => try ctx.emit(.{
+                    .op = if (isFloatish(ctx, u.expr)) .fneg else .neg,
+                    .dst = d,
+                    .src0 = v,
+                }),
                 .bit_not => try ctx.emit(.{ .op = .bit_not, .dst = d, .src0 = v }),
                 .not => {
                     const z = try ctx.fresh();
@@ -6695,19 +6724,23 @@ fn lowerMethodOrIfaceCall(
         (if (base_expr.* == .ident) (ctx.meta.get(base_expr.ident) orelse SlotMeta{ .kind = .scalar }).type_name else "");
 
     // iface value? (local meta, package global, field/index via inferMetaFromExpr)
+    // Method index must come from *this* iface — scanning every iface picks the wrong
+    // slot when names collide (Clock.begin_frame vs PresentBackend.begin_frame).
     if (inferMetaFromExpr(ctx, base_expr)) |m| {
         if (m.kind == .iface_ptr) {
-            return try lowerIfaceMethod(ctx, base_slot, method, args);
+            const iname = if (m.type_name.len > 0) m.type_name else concrete;
+            return try lowerIfaceMethod(ctx, base_slot, iname, method, args);
         }
     } else if (base_expr.* == .ident) {
         if (ctx.meta.get(base_expr.ident)) |m| {
             if (m.kind == .iface_ptr) {
-                return try lowerIfaceMethod(ctx, base_slot, method, args);
+                const iname = if (m.type_name.len > 0) m.type_name else concrete;
+                return try lowerIfaceMethod(ctx, base_slot, iname, method, args);
             }
         }
     }
     if (ctx.ifaces.contains(concrete)) {
-        return try lowerIfaceMethod(ctx, base_slot, method, args);
+        return try lowerIfaceMethod(ctx, base_slot, concrete, method, args);
     }
 
     // `__Slice_byte` is the layout name for `str`/`bytes`; methods attach to `str`.
@@ -6804,17 +6837,29 @@ fn lowerMethodOrIfaceCall(
     return d;
 }
 
-fn lowerIfaceMethod(ctx: *Ctx, fat: u32, method: []const u8, args: []*ast.Expr) LowerError!u32 {
+fn lowerIfaceMethod(ctx: *Ctx, fat: u32, iface_name: []const u8, method: []const u8, args: []*ast.Expr) LowerError!u32 {
     var method_index: i64 = -1;
-    var it = ctx.ifaces.iterator();
-    while (it.next()) |e| {
-        for (e.value_ptr.methods, 0..) |ms, i| {
-            if (std.mem.eql(u8, ms.name, method)) {
-                method_index = @intCast(i);
-                break;
+    if (iface_name.len > 0) {
+        if (ctx.ifaces.get(iface_name)) |iface| {
+            for (iface.methods, 0..) |ms, i| {
+                if (std.mem.eql(u8, ms.name, method)) {
+                    method_index = @intCast(i);
+                    break;
+                }
             }
         }
-        if (method_index >= 0) break;
+    } else {
+        // Legacy fallback only when the receiver carries no iface type name.
+        var it = ctx.ifaces.iterator();
+        while (it.next()) |e| {
+            for (e.value_ptr.methods, 0..) |ms, i| {
+                if (std.mem.eql(u8, ms.name, method)) {
+                    method_index = @intCast(i);
+                    break;
+                }
+            }
+            if (method_index >= 0) break;
+        }
     }
     if (method_index < 0) return error.UnknownName;
 

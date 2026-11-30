@@ -430,9 +430,25 @@ fn emitInst(writer: anytype, prog: *const ir.Program, fname: []const u8, ninst: 
             try writer.writeAll("  movzx rax, al\n");
             try writer.print("  mov qword ptr [rbp - {d}], rax\n", .{slot(inst.dst)});
         },
+        .flt, .fle => {
+            // comisd: CF=1 if src0 < src1 (or unordered); ZF=1 if equal/unordered.
+            try writer.print("  movsd xmm0, qword ptr [rbp - {d}]\n", .{slot(inst.src0)});
+            try writer.print("  comisd xmm0, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+            const set = if (inst.op == .flt) "setb" else "setbe";
+            try writer.print("  {s} al\n", .{set});
+            try writer.writeAll("  movzx rax, al\n");
+            try writer.print("  mov qword ptr [rbp - {d}], rax\n", .{slot(inst.dst)});
+        },
         .neg => {
             try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src0)});
             try writer.writeAll("  neg rax\n");
+            try writer.print("  mov qword ptr [rbp - {d}], rax\n", .{slot(inst.dst)});
+        },
+        .fneg => {
+            // Flip IEEE sign bit (not two's-complement neg).
+            try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src0)});
+            try writer.writeAll("  mov rcx, 0x8000000000000000\n");
+            try writer.writeAll("  xor rax, rcx\n");
             try writer.print("  mov qword ptr [rbp - {d}], rax\n", .{slot(inst.dst)});
         },
         .bit_not => {
