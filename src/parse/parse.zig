@@ -2470,10 +2470,36 @@ pub const Parser = struct {
         return self.tok.kind == .arrow;
     }
 
-    const Snap = struct { i: usize, line: u32, col: u32, tok: lex.Token };
+    // Include lexer SEP / bracket state — named-arg and other lookahads call
+    // advance() which may pop '(' and then a newline would insert SEP (JOG-254 smoke).
+    const Snap = struct {
+        i: usize,
+        line: u32,
+        col: u32,
+        tok: lex.Token,
+        last_kind: lex.TokenKind,
+        has_last: bool,
+        brackets: [64]u8,
+        bracket_depth: usize,
+        pending_sep: bool,
+        sep_line: u32,
+        sep_col: u32,
+    };
 
     fn snapshot(self: *Parser) Snap {
-        return .{ .i = self.lx.i, .line = self.lx.line, .col = self.lx.col, .tok = self.tok };
+        return .{
+            .i = self.lx.i,
+            .line = self.lx.line,
+            .col = self.lx.col,
+            .tok = self.tok,
+            .last_kind = self.lx.last_kind,
+            .has_last = self.lx.has_last,
+            .brackets = self.lx.brackets,
+            .bracket_depth = self.lx.bracket_depth,
+            .pending_sep = self.lx.pending_sep,
+            .sep_line = self.lx.sep_line,
+            .sep_col = self.lx.sep_col,
+        };
     }
 
     fn restore(self: *Parser, s: Snap) void {
@@ -2481,6 +2507,13 @@ pub const Parser = struct {
         self.lx.line = s.line;
         self.lx.col = s.col;
         self.tok = s.tok;
+        self.lx.last_kind = s.last_kind;
+        self.lx.has_last = s.has_last;
+        self.lx.brackets = s.brackets;
+        self.lx.bracket_depth = s.bracket_depth;
+        self.lx.pending_sep = s.pending_sep;
+        self.lx.sep_line = s.sep_line;
+        self.lx.sep_col = s.sep_col;
     }
 
     fn parseInterpParts(self: *Parser, inner: []const u8) ParseError!ast.Interp {
