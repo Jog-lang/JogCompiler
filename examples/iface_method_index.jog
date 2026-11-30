@@ -1,0 +1,132 @@
+// Same method names on two interfaces must use *per-iface* vtable indices.
+// Friction 2026-11-30: PresentBackend.begin_frame colliding with Clock.begin_frame.
+
+interface struct Clock {
+    fn begin_frame(): f64
+    fn end_frame()
+    fn now_ms(): i64
+}
+
+interface struct PresentBackend {
+    fn present_2d(tag: i64, dt: f64): i64
+    fn present_3d(tag: i64, dt: f64): i64
+    fn begin_frame(tag: i64, dt: f64): i64
+    fn end_frame(tag: i64, dt: f64): i64
+}
+
+interface struct MapUiController {
+    fn on_key(sc: i64, down: i64)
+    fn on_click(x: i64, y: i64): i64
+    fn visible(): i64
+    fn wants_mouse_lock(): i64
+}
+
+struct TimingClock {
+    base: i64
+}
+
+fn *TimingClock.begin_frame(): f64 {
+    return 0.016
+}
+
+fn *TimingClock.end_frame() {
+}
+
+fn *TimingClock.now_ms(): i64 {
+    return self.base
+}
+
+struct CpuPresent {
+    hits: i64
+}
+
+fn *CpuPresent.present_2d(tag: i64, dt: f64): i64 {
+    self.hits = self.hits + 1
+    return 20 + tag
+}
+
+fn *CpuPresent.present_3d(tag: i64, dt: f64): i64 {
+    self.hits = self.hits + 1
+    return 30 + tag
+}
+
+fn *CpuPresent.begin_frame(tag: i64, dt: f64): i64 {
+    self.hits = self.hits + 1
+    return 10 + tag
+}
+
+fn *CpuPresent.end_frame(tag: i64, dt: f64): i64 {
+    self.hits = self.hits + 1
+    return 40 + tag
+}
+
+struct DefaultMapUi {
+    flag: i64
+}
+
+fn *DefaultMapUi.on_key(sc: i64, down: i64) {
+    self.flag = sc + down
+}
+
+fn *DefaultMapUi.on_click(x: i64, y: i64): i64 {
+    return x + y
+}
+
+fn *DefaultMapUi.visible(): i64 {
+    return self.flag
+}
+
+fn *DefaultMapUi.wants_mouse_lock(): i64 {
+    return 1
+}
+
+fn main() {
+    var clock = TimingClock(base: 100)
+    val c: Clock = clock as Clock
+    if (c.begin_frame() != 0.016) {
+        panic("Clock.begin_frame BAD\n")
+    }
+    c.end_frame()
+    if (c.now_ms() != 100) {
+        panic("Clock.now_ms BAD\n")
+    }
+
+    var cpu = CpuPresent(hits: 0)
+    val pb: PresentBackend = cpu as PresentBackend
+    // begin_frame is index 2 on PresentBackend, index 0 on Clock — must not collide.
+    if (pb.begin_frame(1, 0.0) != 11) {
+        panic("PresentBackend.begin_frame BAD\n")
+    }
+    if (pb.present_2d(2, 0.0) != 22) {
+        panic("PresentBackend.present_2d BAD\n")
+    }
+    if (pb.present_3d(3, 0.0) != 33) {
+        panic("PresentBackend.present_3d BAD\n")
+    }
+    if (pb.end_frame(4, 0.0) != 44) {
+        panic("PresentBackend.end_frame BAD\n")
+    }
+    if (cpu.hits != 4) {
+        panic("PresentBackend hits BAD\n")
+    }
+
+    var map = DefaultMapUi(flag: 0)
+    val ui: MapUiController = map as MapUiController
+    ui.on_key(7, 1)
+    if (ui.visible() != 8) {
+        panic("MapUi visible BAD\n")
+    }
+    if (ui.on_click(3, 4) != 7) {
+        panic("MapUi on_click BAD\n")
+    }
+    if (ui.wants_mouse_lock() != 1) {
+        panic("MapUi lock BAD\n")
+    }
+
+    // Clock still correct after PresentBackend / MapUi casts.
+    if (c.begin_frame() != 0.016) {
+        panic("Clock.begin_frame after peers BAD\n")
+    }
+
+    print("iface method index ok\n")
+}

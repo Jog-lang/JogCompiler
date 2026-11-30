@@ -360,7 +360,24 @@ fn emitInst(writer: anytype, prog: *const ir.Program, fname: []const u8, ninst: 
         .le => try writer.print("  s[{d}] = s[{d}] <= s[{d}];\n", .{ inst.dst, inst.src0, inst.src1 }),
         .ult => try writer.print("  s[{d}] = (uint64_t)s[{d}] < (uint64_t)s[{d}];\n", .{ inst.dst, inst.src0, inst.src1 }),
         .ule => try writer.print("  s[{d}] = (uint64_t)s[{d}] <= (uint64_t)s[{d}];\n", .{ inst.dst, inst.src0, inst.src1 }),
+        .flt, .fle => {
+            const op: []const u8 = if (inst.op == .flt) "<" else "<=";
+            try writer.writeAll("  {\n");
+            try writer.writeAll("    double a, b;\n");
+            try writer.print("    memcpy(&a, &s[{d}], 8);\n", .{inst.src0});
+            try writer.print("    memcpy(&b, &s[{d}], 8);\n", .{inst.src1});
+            try writer.print("    s[{d}] = a {s} b;\n", .{ inst.dst, op });
+            try writer.writeAll("  }\n");
+        },
         .neg => try writer.print("  s[{d}] = -s[{d}];\n", .{ inst.dst, inst.src0 }),
+        .fneg => {
+            try writer.writeAll("  {\n");
+            try writer.writeAll("    double a;\n");
+            try writer.print("    memcpy(&a, &s[{d}], 8);\n", .{inst.src0});
+            try writer.writeAll("    a = -a;\n");
+            try writer.print("    memcpy(&s[{d}], &a, 8);\n", .{inst.dst});
+            try writer.writeAll("  }\n");
+        },
         .bit_not => try writer.print("  s[{d}] = ~s[{d}];\n", .{ inst.dst, inst.src0 }),
         .call => try emitCall(writer, prog, inst, false),
         .icall => {
