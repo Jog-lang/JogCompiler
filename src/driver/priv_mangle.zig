@@ -38,9 +38,10 @@ pub fn mangleFilePrivateFns(file: *ast.File, path: []const u8) !void {
 }
 
 /// After every file in a flatten merge is parsed (and private-mangled), public
-/// top-level fns that share a bare name across packages would emit duplicate
-/// asm symbols (`join` / `.Ljoin_end`). Path-qualify those colliding decls and
-/// rewrite same-file / same-package bare calls plus `import_bind.fn` sites.
+/// top-level fns that share a bare name across packages — or with an `extern`
+/// C symbol (`rename`, `open`, …) — would emit duplicate asm symbols / shadow
+/// libc. Path-qualify those colliding Jog decls and rewrite same-file /
+/// same-package bare calls plus `import_bind.fn` sites.
 pub fn mangleCollidingPublicFns(files: []ast.File, paths: []const []const u8) !void {
     if (files.len != paths.len) return error.InvalidPathList;
     if (files.len < 2) return;
@@ -62,6 +63,16 @@ pub fn mangleCollidingPublicFns(files: []ast.File, paths: []const []const u8) !v
                     const gop = try def_counts.getOrPut(gpa, fd.name);
                     if (!gop.found_existing) gop.value_ptr.* = 0;
                     gop.value_ptr.* += 1;
+                },
+                // Extern/C ABI names (`rename`, `open`, …) also claim the asm
+                // symbol. A Jog `actual fn rename` that keeps the bare name
+                // shadows libc so `c.rename` recurses into itself.
+                .extern_block => |eb| {
+                    for (eb.fns) |ef| {
+                        const gop = try def_counts.getOrPut(gpa, ef.name);
+                        if (!gop.found_existing) gop.value_ptr.* = 0;
+                        gop.value_ptr.* += 1;
+                    }
                 },
                 else => {},
             }

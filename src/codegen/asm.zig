@@ -516,6 +516,7 @@ fn emitInst(writer: anytype, prog: *const ir.Program, fname: []const u8, ninst: 
                     if (callee.float_ret) {
                         try writer.print("  movsd qword ptr [rbp - {d}], xmm0\n", .{slot(inst.dst)});
                     } else {
+                        if (callee.sext_ret) try writer.writeAll("  movsxd rax, eax\n");
                         try writer.print("  mov qword ptr [rbp - {d}], rax\n", .{slot(inst.dst)});
                     }
                 }
@@ -543,6 +544,7 @@ fn emitInst(writer: anytype, prog: *const ir.Program, fname: []const u8, ninst: 
                     try writer.print("  add rsp, {d}\n", .{stack_bytes});
                 }
                 if (inst.dst != ir.none) {
+                    if (callee.sext_ret) try writer.writeAll("  movsxd rax, eax\n");
                     try writer.print("  mov qword ptr [rbp - {d}], rax\n", .{slot(inst.dst)});
                 }
             }

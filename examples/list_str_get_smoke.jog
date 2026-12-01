@@ -1,0 +1,30 @@
+// List<str>.get must copy the 16-byte header at ptr+i*16, not index through
+// the first element's .ptr as if *str were a byte slice.
+import std.list
+import std.mem
+
+fn main() {
+    with (mem.heap()) {
+        var xs = list.empty<str>()
+        xs.push("a2")
+        xs.push(".hid")
+        xs.push("B")
+        // Insertion-sort style reads: get(i) then compare with get(j-1).
+        val key = xs.get(1)
+        val prev = xs.get(0)
+        if key.len != 4 {
+            panic("key len")
+        }
+        if prev.len != 2 {
+            panic("prev len")
+        }
+        if key.ptr[0] != '.' as u8 {
+            panic("key byte")
+        }
+        if prev.ptr[0] != 'a' as u8 {
+            panic("prev byte")
+        }
+        xs.free()
+    }
+    print("list str get ok\n")
+}

@@ -129,6 +129,8 @@ pub const Callee = struct {
     ptr_args: u16 = 0,
     /// `extern` return is i64/u64 (wasm32 i64, not intptr_t).
     wide_ret: bool = false,
+    /// `extern` return is signed 32-bit (`int` / `i32`) — native asm must `movsxd` rax.
+    sext_ret: bool = false,
     /// `extern` with no return type — wasm32 void vs i32 signature.
     void_ret: bool = false,
     /// Declared arity for C prototype emit (`extern` only; 0 ⇒ `(void)`).
@@ -205,6 +207,13 @@ fn floatArgMask(params: []ast.Param) u16 {
 fn isWideIntTypeExpr(te: *ast.TypeExpr) bool {
     return switch (te.*) {
         .name => |n| std.mem.eql(u8, n, "i64") or std.mem.eql(u8, n, "u64"),
+        else => false,
+    };
+}
+
+fn isSignedI32TypeExpr(te: *ast.TypeExpr) bool {
+    return switch (te.*) {
+        .name => |n| std.mem.eql(u8, n, "i32") or std.mem.eql(u8, n, "int"),
         else => false,
     };
 }
@@ -535,6 +544,7 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
                 for (eb.fns) |ef| {
                     const fret = if (ef.ret) |r| isFloatTypeExpr(r) else false;
                     const wret = if (ef.ret) |r| isWideIntTypeExpr(r) else false;
+                    const sret = if (ef.ret) |r| isSignedI32TypeExpr(r) else false;
                     try internCallee(a, &callees, &callee_map, .{
                         .kind = .extern_c,
                         .name = ef.name,
@@ -543,6 +553,7 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
                         .wide_args = wideArgMask(ef.params),
                         .ptr_args = ptrArgMask(ef.params),
                         .wide_ret = wret,
+                        .sext_ret = sret,
                         .void_ret = ef.ret == null,
                         .nparams = @intCast(@min(ef.params.len, max_call_args)),
                     });
@@ -2346,16 +2357,23 @@ fn metaForTypeExpr(a: std.mem.Allocator, te: *ast.TypeExpr, structs: *std.String
             // All data pointers are raw_ptr so `&p` LEAs the local. struct_ptr is
             // reserved for values that already hold a durable header address
             // (`var b: Box = Box()`), where `&b` is the header pointer itself.
-            // Byte pointers must keep elem_size 1 so `s.ptr + i` is not scaled by 8.
+            // Byte pointers keep elem_size 1; `*str` / `*bytes` are 16-byte headers.
             const es: u32 = if (std.mem.eql(u8, pointee, "byte") or std.mem.eql(u8, pointee, "u8") or std.mem.eql(u8, pointee, "bool") or std.mem.eql(u8, pointee, "void"))
                 1
+            else if (std.mem.eql(u8, pointee, "str") or std.mem.eql(u8, pointee, "bytes"))
+                16
             else
                 8;
             return .{ .kind = .raw_ptr, .type_name = pointee, .elem_size = es };
         },
         .array => |arr| {
             const en = try resolveRetName(a, structs, arr.elem);
-            const es: u32 = if (std.mem.eql(u8, en, "byte") or std.mem.eql(u8, en, "u8") or std.mem.eql(u8, en, "bool")) 1 else 8;
+            const es: u32 = if (std.mem.eql(u8, en, "byte") or std.mem.eql(u8, en, "u8") or std.mem.eql(u8, en, "bool"))
+                1
+            else if (std.mem.eql(u8, en, "str") or std.mem.eql(u8, en, "bytes"))
+                16
+            else
+                8;
             return .{
                 .kind = .array_ptr,
                 .type_name = en,
@@ -3366,7 +3384,59 @@ fn emitWordCopy(ctx: *Ctx, dst: u32, src: u32, nbytes: i64) LowerError!void {
     }
 }
 
+/// Stack pack buffer for `...T` call args. Wide T (`str` / structs) are stored
+/// inline at stride size(T) so `elements.ptr + i` matches callee `array_ptr` meta.
+/// Scalar / pointer T stay one 8-byte slot each (header pointers for small structs
+/// still go through the es>8 path when layout says so).
+fn lowerPackBuffer(ctx: *Ctx, elems: []*ast.Expr) LowerError!struct { ptr: u32, len: u32 } {
+    const pack_n = elems.len;
+    var es: i64 = 8;
+    if (pack_n > 0) {
+        if (elems[0].* == .string) {
+            es = 16;
+        } else if (inferMetaFromExpr(ctx, elems[0])) |m| {
+            if (std.mem.eql(u8, m.type_name, "str") or std.mem.eql(u8, m.type_name, "bytes")) {
+                es = 16;
+            } else if (m.type_name.len > 0 and ctx.structs.contains(m.type_name)) {
+                const sz = layoutSizeOf(ctx, m.type_name);
+                if (sz > 8) es = sz;
+            }
+        }
+    }
+    const slots_per: usize = @intCast(@max(@divTrunc(es, 8), 1));
+    const nslots = pack_n * slots_per;
+    const first = try ctx.fresh();
+    try ctx.emit(.{ .op = .iconst, .dst = first, .aux = 0 });
+    var j: usize = 1;
+    while (j < nslots) : (j += 1) {
+        const s = try ctx.fresh();
+        try ctx.emit(.{ .op = .iconst, .dst = s, .aux = 0 });
+    }
+    const ptr = try ctx.fresh();
+    try ctx.emit(.{ .op = .lea_slot, .dst = ptr, .src0 = first });
+    var k: usize = 0;
+    while (k < pack_n) : (k += 1) {
+        const val = try lowerExpr(ctx, elems[k]);
+        const addr = try ctx.fresh();
+        const off = try ctx.fresh();
+        try ctx.emit(.{ .op = .iconst, .dst = off, .aux = @as(i64, @intCast(k)) * es });
+        try ctx.emit(.{ .op = .sub, .dst = addr, .src0 = ptr, .src1 = off });
+        if (es > 8) {
+            try emitWordCopy(ctx, addr, val, es);
+        } else {
+            try ctx.emit(.{ .op = .store, .src0 = addr, .src1 = val });
+        }
+    }
+    const len = try ctx.fresh();
+    try ctx.emit(.{ .op = .iconst, .dst = len, .aux = @intCast(pack_n) });
+    return .{ .ptr = ptr, .len = len };
+}
+
 fn isSliceHeaderMeta(m: SlotMeta) bool {
+    // Value/header only. `raw_ptr`/`array_ptr` with type_name "str" means *str / [N]str
+    // (element stride 16), not a `{ptr,len}` header to peel through `.ptr`.
+    if (m.kind == .raw_ptr or m.kind == .array_ptr or m.kind == .opt_ptr or m.kind == .iface_ptr)
+        return false;
     if (std.mem.eql(u8, m.type_name, "str") or std.mem.eql(u8, m.type_name, "bytes")) return true;
     if (std.mem.startsWith(u8, m.type_name, "__Slice_")) return true;
     return false;
@@ -6586,32 +6656,12 @@ fn lowerFnCall(ctx: *Ctx, fi: FnInfo, args: []*ast.Expr, with_args: []*ast.Expr,
             arg_slots[arity] = try maybeCoerceArg(ctx, raw, expanded[i], if (i < fi.params.len) fi.params[i].ty else null);
             arity += 1;
         }
-        const pack_n = expanded.len - fixed;
-        // Stack buffer of pack_n slots (same layout as `[N]T` locals).
-        const first = try ctx.fresh();
-        try ctx.emit(.{ .op = .iconst, .dst = first, .aux = 0 });
-        var j: usize = 1;
-        while (j < pack_n) : (j += 1) {
-            const s = try ctx.fresh();
-            try ctx.emit(.{ .op = .iconst, .dst = s, .aux = 0 });
-        }
-        const ptr = try ctx.fresh();
-        try ctx.emit(.{ .op = .lea_slot, .dst = ptr, .src0 = first });
-        var k: usize = 0;
-        while (k < pack_n) : (k += 1) {
-            const val = try lowerExpr(ctx, expanded[fixed + k]);
-            const addr = try ctx.fresh();
-            const off = try ctx.fresh();
-            try ctx.emit(.{ .op = .iconst, .dst = off, .aux = @intCast(k * 8) });
-            try ctx.emit(.{ .op = .sub, .dst = addr, .src0 = ptr, .src1 = off });
-            try ctx.emit(.{ .op = .store, .src0 = addr, .src1 = val });
-        }
-        const len = try ctx.fresh();
-        try ctx.emit(.{ .op = .iconst, .dst = len, .aux = @intCast(pack_n) });
+        const pack_elems = expanded[fixed..];
+        const pack = try lowerPackBuffer(ctx, pack_elems);
         if (arity + 2 > max_call_args) return error.TooManyArgs;
-        arg_slots[arity] = ptr;
+        arg_slots[arity] = pack.ptr;
         arity += 1;
-        arg_slots[arity] = len;
+        arg_slots[arity] = pack.len;
         arity += 1;
     } else {
         if (expanded.len + arity > max_call_args) return error.TooManyArgs;
@@ -6873,31 +6923,12 @@ fn lowerMethodOrIfaceCall(
             arg_slots[arity] = try lowerExpr(ctx, args[i]);
             arity += 1;
         }
-        const pack_n = args.len - fixed;
-        const first = try ctx.fresh();
-        try ctx.emit(.{ .op = .iconst, .dst = first, .aux = 0 });
-        var j: usize = 1;
-        while (j < pack_n) : (j += 1) {
-            const s = try ctx.fresh();
-            try ctx.emit(.{ .op = .iconst, .dst = s, .aux = 0 });
-        }
-        const ptr = try ctx.fresh();
-        try ctx.emit(.{ .op = .lea_slot, .dst = ptr, .src0 = first });
-        var k: usize = 0;
-        while (k < pack_n) : (k += 1) {
-            const val = try lowerExpr(ctx, args[fixed + k]);
-            const addr = try ctx.fresh();
-            const off = try ctx.fresh();
-            try ctx.emit(.{ .op = .iconst, .dst = off, .aux = @intCast(k * 8) });
-            try ctx.emit(.{ .op = .sub, .dst = addr, .src0 = ptr, .src1 = off });
-            try ctx.emit(.{ .op = .store, .src0 = addr, .src1 = val });
-        }
-        const len = try ctx.fresh();
-        try ctx.emit(.{ .op = .iconst, .dst = len, .aux = @intCast(pack_n) });
+        const pack_elems = args[fixed..];
+        const pack = try lowerPackBuffer(ctx, pack_elems);
         if (arity + 2 > max_call_args) return error.TooManyArgs;
-        arg_slots[arity] = ptr;
+        arg_slots[arity] = pack.ptr;
         arity += 1;
-        arg_slots[arity] = len;
+        arg_slots[arity] = pack.len;
         arity += 1;
     } else {
         if (args.len + arity > max_call_args) return error.TooManyArgs;
