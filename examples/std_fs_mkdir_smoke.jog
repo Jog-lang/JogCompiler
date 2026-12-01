@@ -1,0 +1,21 @@
+// Friction 2026-12-01: jogrt_mkdir is linked from jogrt_io.c (mode_t hidden).
+// `jog check std/fs` covers expect+with; this smoke proves the runtime symbol.
+import std.c
+
+fn main() {
+    val path = c"/tmp/jog-fs-mkdir-smoke"
+    // Best-effort cleanup if a prior run left the dir.
+    c.rmdir(path)
+    if c.jogrt_mkdir(path) != 0 {
+        panic("jogrt_mkdir failed\n")
+    }
+    val fd = c.open(path, 0)
+    if fd < 0 {
+        panic("mkdir path missing\n")
+    }
+    c.close(fd)
+    if c.rmdir(path) != 0 {
+        panic("rmdir failed\n")
+    }
+    print("jogrt_mkdir ok\n")
+}

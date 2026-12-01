@@ -181,6 +181,7 @@ pub fn main() !void {
         }, diag_json, stdout, .{
             .modules = modules.items,
             .include_test_requires = include_test,
+            .include_tests = include_test,
         });
         return;
     }

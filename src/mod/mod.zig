@@ -314,9 +314,14 @@ fn isForeignPlatformSource(basename: []const u8) bool {
     };
     const plats = [_][]const u8{ "windows", "linux", "macos", "wasm", "posix" };
     for (plats) |plat| {
-        var buf: [32]u8 = undefined;
+        var buf: [48]u8 = undefined;
+        // `foo.windows.jog` and companion `foo.windows.test.jog`.
         const suf = std.fmt.bufPrint(&buf, ".{s}.jog", .{plat}) catch continue;
-        if (!std.mem.endsWith(u8, basename, suf)) continue;
+        const is_plat = std.mem.endsWith(u8, basename, suf);
+        var tbuf: [56]u8 = undefined;
+        const test_suf = std.fmt.bufPrint(&tbuf, ".{s}.test.jog", .{plat}) catch continue;
+        const is_plat_test = std.mem.endsWith(u8, basename, test_suf);
+        if (!is_plat and !is_plat_test) continue;
         if (std.mem.eql(u8, plat, "posix")) {
             return !(std.mem.eql(u8, host, "linux") or std.mem.eql(u8, host, "macos"));
         }

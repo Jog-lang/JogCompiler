@@ -137,6 +137,8 @@ pub const ExternFn = struct {
     name: []const u8,
     params: []Param,
     ret: ?*TypeExpr,
+    /// `with (…)` contexts — only on `expect fn` (extern blocks leave this empty).
+    contexts: []ContextParam = &.{},
 };
 
 pub const TypeAlias = struct {

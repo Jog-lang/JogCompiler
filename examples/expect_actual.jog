@@ -1,15 +1,25 @@
 // expect/actual: platform hook with Jog body.
+// Also covers `expect fn … with (…)` (Friction 2026-12-01 / std.fs).
 
 expect fn platform_id(): i64
+expect fn bumped(n: i64): i64 with (delta: i64)
 
 actual fn platform_id(): i64 {
     return 42
 }
 
+actual fn bumped(n: i64): i64 with (delta: i64) {
+    return n + delta
+}
+
 fn main() {
-    if (platform_id() == 42) {
-        print("expect actual ok\n")
-    } else {
+    if (platform_id() != 42) {
         panic("expect actual fail\n")
     }
+    with (7) {
+        if (bumped(35) != 42) {
+            panic("expect with fail\n")
+        }
+    }
+    print("expect actual ok\n")
 }
