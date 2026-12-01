@@ -6770,8 +6770,16 @@ fn lowerPointerReceiver(ctx: *Ctx, base_expr: *ast.Expr, base_slot: u32) LowerEr
                 // Durable struct / array / iface locals already store a data pointer.
                 if (m.kind == .struct_ptr or m.kind == .array_ptr or m.kind == .iface_ptr)
                     return base_slot;
+                // `*Struct` params/locals are raw_ptr (so unary `&p` can LEA the
+                // slot). Pointer-recv methods want that pointer value, not `&p`
+                // (`**Struct`) — `names.free()` with `names: *List` was smashing
+                // the caller's saved rbp via List.free reading the wrong self.
+                if (m.kind == .raw_ptr and m.type_name.len > 0) {
+                    if (ctx.structs.contains(m.type_name) or ctx.structs.contains(typeNameLeaf(m.type_name)))
+                        return base_slot;
+                }
             }
-            // Scalar / raw_ptr local: method wants `&local`.
+            // Scalar / non-struct raw_ptr local: method wants `&local`.
             if (ctx.slots.get(name)) |slot| {
                 const d = try ctx.fresh();
                 try ctx.emit(.{ .op = .lea_slot, .dst = d, .src0 = slot });

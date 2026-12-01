@@ -1,0 +1,9 @@
+// Public name collides with b.jog — must path-mangle under flatten.
+
+fn collide(): i64 {
+    return 1
+}
+
+fn a_val(): i64 {
+    return collide()
+}
