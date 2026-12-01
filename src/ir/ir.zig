@@ -695,7 +695,7 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
                     try fn_infos.put(a, ef.name, .{
                         .mangled = ef.name,
                         .nparams = @intCast(ef.params.len),
-                        .contexts = &[_]ast.ContextParam{},
+                        .contexts = ef.contexts,
                         .exported = false,
                         .params = ef.params,
                         .ret_name = ret_name,

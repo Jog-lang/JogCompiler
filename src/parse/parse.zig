@@ -171,12 +171,24 @@ pub const Parser = struct {
                 const name = self.tok.text;
                 self.advance();
                 const params = try self.parseParamList();
+                // Same ret/with order as parseFn: allow `with` before or after `: type`.
+                // Expect has no body (Platforms.md).
                 var ret: ?*ast.TypeExpr = null;
-                if (self.tok.kind == .colon) {
-                    self.advance();
-                    ret = try self.parseTypeExpr();
+                var contexts: []ast.ContextParam = &.{};
+                if (self.tok.kind == .kw_with) {
+                    contexts = try self.parseContextClause();
+                    if (self.tok.kind == .colon) {
+                        self.advance();
+                        ret = try self.parseTypeExpr();
+                    }
+                } else {
+                    if (self.tok.kind == .colon) {
+                        self.advance();
+                        ret = try self.parseTypeExpr();
+                    }
+                    contexts = try self.parseContextClause();
                 }
-                return .{ .expect_fn = .{ .name = name, .params = params, .ret = ret } };
+                return .{ .expect_fn = .{ .name = name, .params = params, .ret = ret, .contexts = contexts } };
             },
             .kw_actual => {
                 self.advance();

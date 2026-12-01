@@ -238,7 +238,7 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
                 stub.* = .{
                     .name = ef.name,
                     .params = ef.params,
-                    .contexts = &[_]ast.ContextParam{},
+                    .contexts = ef.contexts,
                     .ret = ef.ret,
                     .body = null,
                     .exported = false,
@@ -277,6 +277,7 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
         switch (d.*) {
             .expect_fn => |ef| {
                 for (ef.params) |p| _ = try resolveTypeExpr(a, &types, p.ty, &diags);
+                for (ef.contexts) |ctx| _ = try resolveTypeExpr(a, &types, ctx.ty, &diags);
                 if (ef.ret) |r| _ = try resolveTypeExpr(a, &types, r, &diags);
             },
             .extern_block => |eb| {
@@ -1025,13 +1026,19 @@ fn checkExpr(
                 return try voidType(a);
             }
             // Chan<T>.init / ch.send / task.join — accept; lower special-cases.
+            // Skip when the base is an import bind (`c.close` is libc, not Chan.close).
             if (c.callee.* == .field) {
                 const fname = c.callee.field.name;
-                if (c.callee.field.base.* == .type_value or
+                const base_is_import_bind = blk: {
+                    if (c.callee.field.base.* != .ident) break :blk false;
+                    const bn = c.callee.field.base.ident;
+                    break :blk lookupVar(scope, bn) == null and isImportBind(bn);
+                };
+                if (!base_is_import_bind and (c.callee.field.base.* == .type_value or
                     std.mem.eql(u8, fname, "send") or std.mem.eql(u8, fname, "recv") or
                     std.mem.eql(u8, fname, "close") or std.mem.eql(u8, fname, "free") or
                     std.mem.eql(u8, fname, "join") or std.mem.eql(u8, fname, "init") or
-                    std.mem.eql(u8, fname, "cancel"))
+                    std.mem.eql(u8, fname, "cancel")))
                 {
                     _ = try checkExpr(a, types, fns, structs, methods, scope, c.callee.field.base, diags);
                     for (c.args) |arg| _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
@@ -1739,6 +1746,8 @@ fn canAssign(from: *TypeInfo, to: *TypeInfo) bool {
     if (from.kind == to.kind and std.mem.eql(u8, from.name, to.name)) return true;
     // `bytes` / `str` builtins vs same-kind aliases that share the spelling.
     if (from.kind == to.kind and (from.kind == .bytes_ty or from.kind == .string_ty)) return true;
+    // Types.md / Friction: `str` is const `bytes`; bytes converts to str (not reverse).
+    if (from.kind == .bytes_ty and to.kind == .string_ty) return true;
     // Function values are interchangeable at this check depth.
     if (from.kind == .iface_fn and to.kind == .iface_fn) return true;
     // Generic type params are placeholders in the check subset.
