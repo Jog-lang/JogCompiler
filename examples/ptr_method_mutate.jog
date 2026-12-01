@@ -1,0 +1,63 @@
+// Friction 2026-12-01: `*T` method calls via pointer locals/params must mutate.
+// Also covers pointer-typed field receivers (`o.p.m()` when `p: *T`).
+
+struct Box {
+    n: i64
+}
+
+struct Outer {
+    tag: i64
+    box: *Box
+}
+
+fn *Box.set(v: i64) {
+    self.n = v
+}
+
+fn *Box.bump() {
+    self.n = self.n + 1
+}
+
+fn *Box.get(): i64 {
+    return self.n
+}
+
+fn apply(p: *Box) {
+    p.set(42)
+}
+
+fn via_outer(o: *Outer) {
+    o.box.set(7)
+}
+
+fn main() {
+    var b = Box(n: 0)
+    apply(&b)
+    if (b.n != 42) {
+        panic("apply param\n")
+    }
+
+    var c = Box(n: 0)
+    val p = &c
+    p.bump()
+    if (c.n != 1) {
+        panic("pointer local\n")
+    }
+    p.set(10)
+    if (p.get() != 10) {
+        panic("pointer local get\n")
+    }
+
+    var d = Box(n: 0)
+    var o = Outer(tag: 1, box: &d)
+    via_outer(&o)
+    if (d.n != 7) {
+        panic("pointer field via param\n")
+    }
+    o.box.bump()
+    if (d.get() != 8) {
+        panic("pointer field local\n")
+    }
+
+    print("ptr method mutate ok\n")
+}

@@ -1,0 +1,57 @@
+import std.testing
+
+struct Box {
+    n: i64
+}
+
+struct Outer {
+    tag: i64
+    box: *Box
+}
+
+fn *Box.set(v: i64) {
+    self.n = v
+}
+
+fn *Box.bump() {
+    self.n = self.n + 1
+}
+
+fn *Box.get(): i64 {
+    return self.n
+}
+
+fn apply(p: *Box) {
+    p.set(42)
+}
+
+fn via_outer(o: *Outer) {
+    o.box.set(7)
+}
+
+@test
+fn mutateViaPointerParam() with (t: testing.Testing) {
+    var b = Box(n: 0)
+    apply(&b)
+    t.expect(b.n == 42)
+}
+
+@test
+fn mutateViaPointerLocal() with (t: testing.Testing) {
+    var b = Box(n: 0)
+    val p = &b
+    p.bump()
+    t.expect(b.n == 1)
+    p.set(10)
+    t.expect(p.get() == 10)
+}
+
+@test
+fn mutateViaPointerField() with (t: testing.Testing) {
+    var b = Box(n: 0)
+    var o = Outer(tag: 1, box: &b)
+    via_outer(&o)
+    t.expect(b.n == 7)
+    o.box.bump()
+    t.expect(b.get() == 8)
+}

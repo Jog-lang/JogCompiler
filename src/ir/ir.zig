@@ -3254,8 +3254,13 @@ fn inferMetaFromExpr(ctx: *Ctx, e: *ast.Expr) ?SlotMeta {
                     if (inferMetaFromExpr(ctx, u.expr)) |m| {
                         if (m.kind == .array_ptr)
                             return .{ .kind = .raw_ptr, .type_name = m.type_name, .elem_size = if (m.elem_size > 0) m.elem_size else 8 };
-                        if (m.kind == .struct_ptr or m.kind == .iface_ptr)
-                            return m;
+                        // `&b` on a durable struct/iface local is `*T`, not another
+                        // header value. Returning struct_ptr made `val p = &b`
+                        // take the durable-copy path and mutate a clone.
+                        if (m.kind == .struct_ptr or m.kind == .iface_ptr) {
+                            const es: u32 = if (m.elem_size > 0) m.elem_size else 8;
+                            return .{ .kind = .raw_ptr, .type_name = m.type_name, .elem_size = es };
+                        }
                         const es: u32 = if (m.elem_size > 0)
                             m.elem_size
                         else if (std.mem.eql(u8, m.type_name, "byte") or std.mem.eql(u8, m.type_name, "u8") or std.mem.eql(u8, m.type_name, "bool"))
@@ -6801,11 +6806,29 @@ fn coerceToIface(ctx: *Ctx, data_slot: u32, concrete: []const u8, iface_name: []
     return fat;
 }
 
+/// True when a field type is a data pointer (`*T` / `*const T` / `*T?`).
+/// Pointer-recv methods on such fields need the loaded pointer, not `&field`.
+fn fieldTyIsDataPointer(ty: *ast.TypeExpr) bool {
+    return switch (ty.*) {
+        .pointer, .pointer_const => true,
+        .optional => |inner| inner.* == .pointer or inner.* == .pointer_const,
+        else => false,
+    };
+}
+
 /// Address of a `*T` method receiver. Ident struct_ptr locals already hold a
-/// durable header pointer; field receivers need `parent + field_offset`.
+/// durable header pointer; value-struct field receivers need `parent + field_offset`.
 fn lowerPointerReceiver(ctx: *Ctx, base_expr: *ast.Expr, base_slot: u32) LowerError!u32 {
     switch (base_expr.*) {
         .field => |f| {
+            // `o.p.m()` when `p: *T` — `lowerExpr` already loaded the pointer into
+            // `base_slot`. Returning `parent+off` (or `parent` when off==0) would
+            // pass `*Outer` / `**T` and either no-op or smash the wrong object.
+            if (fieldStructName(ctx, f.base)) |tn| {
+                if (findFieldInStruct(ctx, typeNameLeaf(tn), f.name)) |hit| {
+                    if (fieldTyIsDataPointer(hit.ty)) return base_slot;
+                }
+            } else |_| {}
             const parent = try lowerExpr(ctx, f.base);
             const off = try fieldOffset(ctx, f.base, f.name);
             if (off == 0) return parent;
