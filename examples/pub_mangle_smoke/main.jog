@@ -1,0 +1,13 @@
+// Smoke: public top-level fns with the same bare name in two files must
+// link under flattened merge (std.fs.join vs std.text.join class of bug).
+
+import a
+import b
+
+fn main() {
+    if (a.collide() == 1 && b.collide() == 2 && a_val() == 1 && b_val() == 2) {
+        print("pub mangle ok\n")
+    } else {
+        panic("pub mangle fail\n")
+    }
+}

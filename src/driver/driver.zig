@@ -291,6 +291,13 @@ fn finishMergedUnit(
     parts: *std.ArrayListUnmanaged(ast.File),
     decls: *std.ArrayListUnmanaged(ast.Decl),
 ) !Unit {
+    // Public same-name fns across packages → path-stable symbols before the
+    // flattened decl list is sealed (avoids duplicate `join` / `read_all` labels).
+    try priv_mangle.mangleCollidingPublicFns(parts.items, paths.items);
+    decls.clearRetainingCapacity();
+    for (parts.items) |pf| {
+        try decls.appendSlice(allocator, pf.decls);
+    }
     const merged = try decls.toOwnedSlice(allocator);
     const parts_slice = try parts.toOwnedSlice(allocator);
     var file: ast.File = .{
