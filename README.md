@@ -78,7 +78,9 @@ zig build
 ./zig-out/bin/jog build examples/std_math_smoke.jog -o out/std_math_smoke && ./out/std_math_smoke
 ./zig-out/bin/jog build examples/object_flags.jog -o out/object_flags && ./out/object_flags
 ./zig-out/bin/jog build examples/struct_global.jog -o out/struct_global && ./out/struct_global
+./zig-out/bin/jog build examples/ptr_method_mutate.jog -o out/ptr_method_mutate && ./out/ptr_method_mutate
 ./zig-out/bin/jog build examples/if_expr.jog -o out/if_expr && ./out/if_expr
+
 ./zig-out/bin/jog build examples/defer_break_cont.jog -o out/defer_break_cont && ./out/defer_break_cont
 ./zig-out/bin/jog build examples/defer_enum.jog -o out/defer_enum && ./out/defer_enum
 bash examples/emit_object/smoke.sh
