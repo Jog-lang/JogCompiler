@@ -5,8 +5,8 @@
 
 .bss
 .align 16
-# Bump heap (JOG-89): 4 MiB so software framebuffers fit without libc malloc.
-.set JOGRT_HEAP_SIZE, 4194304
+# Bump heap (JOG-89): 16 MiB (.bss, untouched pages cost nothing) so software framebuffers + engine mesh SoA fit without libc malloc.
+.set JOGRT_HEAP_SIZE, 16777216
 jogrt_heap:
   .zero JOGRT_HEAP_SIZE
 jogrt_heap_ptr:
