@@ -1,4 +1,4 @@
-// Struct returns use a circular ret arena — many returns must not OOM the 4 MiB bump.
+// Struct returns use a circular ret arena — many returns must not OOM the bump heap.
 
 struct Hit {
     x: i64

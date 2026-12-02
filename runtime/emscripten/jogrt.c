@@ -22,7 +22,7 @@ void jogrt_set_args(int argc, char **argv) {
 }
 
 
-#define JOGRT_HEAP_SIZE (4 * 1024 * 1024)
+#define JOGRT_HEAP_SIZE (16 * 1024 * 1024)
 #define JOGRT_RET_ARENA_SIZE (1 * 1024 * 1024)
 
 static unsigned char jogrt_heap[JOGRT_HEAP_SIZE];

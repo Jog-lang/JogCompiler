@@ -50,7 +50,7 @@ Top-level `val` with a literal init is a compile-time constant (folded). Top-lev
 | `_start` | Freestanding entry → `main` → `exit` (omitted when linking libc) |
 | `jogrt_print` | `write(1, ptr, len)` |
 | `jogrt_panic` | `write(2, …)` + `exit(1)` |
-| `jogrt_alloc` | bump allocator (4 MiB heap) |
+| `jogrt_alloc` | bump allocator (16 MiB heap) |
 | `jog_host_run_loop` / `jogrt_host_run_loop` | desktop returning mainloop (`while (tick())`) |
 | `jogrt_dispatcher_stub` | No-op stub (pool is `jogrt_dispatcher_pool`) |
 | `jogrt_dispatcher_single` / `jogrt_dispatcher_pool` | Primary Dispatcher handle (1 thread vs N-worker pool) |
