@@ -15,11 +15,13 @@
 // release. reset sets every block's cursor to 0 and keeps the memory.
 // release frees every block and the header.
 //
-// arena(chunk) { ... } inits an arena of that chunk size, installs it as
-// the Allocator context for the block, and release()s when the block
-// returns. alloc panics when out of memory, matching mem.alloc. The
-// (bytes, error?) result stays, and the error is always null: a concrete
-// out-of-memory error cannot be built without allocating.
+// Prefer: var ar = init(chunk); defer ar.release(); with (&ar) { ... }.
+// The old `arena(chunk) { ... }` block helper used a function type with a
+// `with` clause (`() -> () with mem.Allocator`), which tip jog still fails
+// to parse (UnexpectedToken at `with`). See JogDocs bootstrap/Friction.md.
+// alloc panics when out of memory, matching mem.alloc. The (bytes, error?)
+// result stays, and the error is always null: a concrete out-of-memory
+// error cannot be built without allocating.
 
 import std.c
 import std.mem
@@ -127,6 +129,11 @@ private fn *State.bump(size: usize, align: usize): bytes {
     return chunk.place(size, align)
 }
 
+// Private fields are only writable as self.field on a method receiver.
+private fn *Arena.bind(st: *State?) {
+    self.state = st
+}
+
 // chunk_size 0 means 4096. The header is one jogrt block. There is no
 // data block until the first alloc.
 fn init(chunk_size: usize): Arena {
@@ -141,9 +148,9 @@ fn init(chunk_size: usize): Arena {
     val st = raw as *State
     st.head = null
     st.chunk_size = n
-    var arena = Arena()
-    arena.state = st as *State?
-    return arena
+    var a = Arena()
+    a.bind(st as *State?)
+    return a
 }
 
 // Bumps the arena. A missing arena, or an alignment that is not a power
@@ -192,18 +199,6 @@ fn *Arena.reset() {
         val chunk = at!!
         chunk.used = 0
         at = chunk.next
-    }
-}
-
-// chunk_size 0 means 4096, the same as init. The arena is the Allocator
-// for body. release runs when body returns, including by return from the
-// lambda. alloc inside body still panics when out of memory, and the
-// error it returns is always null.
-fn arena(chunk_size: usize, body: () -> () with mem.Allocator) {
-    var a = init(chunk_size)
-    defer a.release()
-    with (&a) {
-        body()
     }
 }
 

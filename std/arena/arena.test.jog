@@ -1,8 +1,8 @@
-// Package arena, same as arena.jog, so the tests see Arena, init, and
-// arena(chunk) { ... } with no import of std.arena. alloc, resize, and
-// free are the Allocator methods. reset and release are called on the
-// arena value. t.expect takes a bool. The block helper installs the
-// arena as the Allocator context and release()s when the block returns.
+// Package arena, same as arena.jog, so the tests see Arena and init with
+// no import of std.arena. alloc, resize, and free are the Allocator
+// methods. reset and release are called on the arena value.
+// t.expect takes a bool. Prefer init + with (&ar) + release (the old
+// arena(chunk) { } helper does not parse on tip — Friction).
 //
 // Programmer-error panics are expectPanic tests at the bottom.
 // Out of memory in init and new_chunk is not an @test.
@@ -167,29 +167,34 @@ fn borrow(n: usize): bytes with (a: mem.Allocator) {
 
 @test
 fn arenaBlock() with (t: testing.Testing) {
-    // The block's Allocator is the arena. The byte written inside is
-    // still visible in `seen` after the call. A second block allocates
-    // again after the first arena has been released.
+    // Manual init + with (&ar) replaces the old arena(chunk) { } helper
+    // (fn type `with` clause does not parse on tip — Friction).
     var seen: i32 = 0
-    arena(64) {
+    var ar1 = init(64)
+    with (&ar1) {
         val b = borrow(4)
         b.ptr[0] = 9
         b.ptr[3] = 8
         seen = b.ptr[0] as i32
     }
+    ar1.release()
     t.expect(seen == 9)
     var again: i32 = 0
-    arena(32) {
+    var ar2 = init(32)
+    with (&ar2) {
         val b = borrow(2)
         b.ptr[0] = 3
         b.ptr[1] = 4
         again = b.ptr[1] as i32
     }
+    ar2.release()
     t.expect(again == 4)
-    arena(16) {
+    var ar3 = init(16)
+    with (&ar3) {
         val b = borrow(1)
         b.ptr[0] = 1
     }
+    ar3.release()
 }
 
 // Out of memory panics in init and new_chunk. Not an @test.
