@@ -4878,9 +4878,7 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                     resolved[i] = te;
                 }
                 break :blk try mangleNamedApp(ctx.a, sl.type_name, resolved);
-            }
-            else
-                sl.type_name;
+            } else sl.type_name;
             const sd = ctx.structs.get(tname) orelse {
                 std.debug.print("struct_lit missing {s}\n", .{tname});
                 return error.UnknownName;
@@ -5790,7 +5788,12 @@ fn lowerCall(ctx: *Ctx, c: ast.Call) LowerError!u32 {
         }
         if (std.mem.eql(u8, name, "spawn")) {
             if (c.args.len != 2) return error.TooManyArgs;
-            const fp = try lowerExpr(ctx, c.args[0]);
+            // JOG-245 pattern (same as `go`): bare fn names lower as fat
+            // `{code,env}` iface_fn values — unwrap the code word; jogrt_spawn
+            // wants a raw code pointer.
+            const fp_pair = try lowerExpr(ctx, c.args[0]);
+            const fp = try ctx.fresh();
+            try ctx.emit(.{ .op = .load, .dst = fp, .src0 = fp_pair });
             const arg = try lowerExpr(ctx, c.args[1]);
             const cid = ctx.callee_map.get("jogrt_spawn").?;
             var inst = Inst{ .op = .call, .dst = none, .aux = cid, .arity = 2 };
@@ -5803,7 +5806,10 @@ fn lowerCall(ctx: *Ctx, c: ast.Call) LowerError!u32 {
         }
         if (std.mem.eql(u8, name, "jog_host_run_loop")) {
             if (c.args.len != 1) return error.TooManyArgs;
-            const fp = try lowerExpr(ctx, c.args[0]);
+            // Same unwrap: jogrt_host_run_loop calls the bare code pointer.
+            const fp_pair = try lowerExpr(ctx, c.args[0]);
+            const fp = try ctx.fresh();
+            try ctx.emit(.{ .op = .load, .dst = fp, .src0 = fp_pair });
             const cid = ctx.callee_map.get("jogrt_host_run_loop").?;
             var inst = Inst{ .op = .call, .dst = none, .aux = cid, .arity = 1 };
             inst.args[0] = fp;
@@ -6741,7 +6747,6 @@ fn maybeCoerceArg(ctx: *Ctx, slot: u32, arg: *ast.Expr, want_ty: ?*ast.TypeExpr)
     if (concrete.len == 0 or std.mem.eql(u8, concrete, want_meta.type_name)) return slot;
     return try coerceToIface(ctx, slot, concrete, want_meta.type_name);
 }
-
 
 fn ensureTypeInfo(ctx: *Ctx, type_name: []const u8) LowerError!u32 {
     const leaf = typeNameLeaf(resolveTypeSubst(ctx, type_name));
