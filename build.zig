@@ -32,24 +32,30 @@ pub fn build(b: *std.Build) void {
 
     // JOG-230: `jog-bindgen` is a separate tool so the compiler binary does not
     // link libclang (design/Compiler.md). `jog bindgen` re-execs this sibling.
-    const bindgen_mod = b.createModule(.{
-        .root_source_file = b.path("src/bindgen/main.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const bindgen_exe = b.addExecutable(.{
-        .name = "jog-bindgen",
-        .root_module = bindgen_mod,
-    });
-    bindgen_exe.linkLibC();
-    bindgen_exe.linkSystemLibrary("clang");
-    // Distro layouts for libclang (Ubuntu llvm-N, Fedora /usr/include + lib64).
-    bindgen_exe.addIncludePath(.{ .cwd_relative = "/usr/lib/llvm-18/include" });
-    bindgen_exe.addIncludePath(.{ .cwd_relative = "/usr/include" });
-    bindgen_exe.addLibraryPath(.{ .cwd_relative = "/usr/lib/llvm-18/lib" });
-    bindgen_exe.addLibraryPath(.{ .cwd_relative = "/usr/lib64" });
-    bindgen_exe.addLibraryPath(.{ .cwd_relative = "/usr/lib" });
-    b.installArtifact(bindgen_exe);
+    // It links system libclang, which needs the distro dev package (e.g.
+    // clang-devel / libclang-dev) providing an unversioned libclang.so. On hosts
+    // without it, build with -Dbindgen=false to skip bindgen and still get jog.
+    const bindgen_enabled = b.option(bool, "bindgen", "Build the jog-bindgen tool (needs system libclang dev)") orelse true;
+    if (bindgen_enabled) {
+        const bindgen_mod = b.createModule(.{
+            .root_source_file = b.path("src/bindgen/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const bindgen_exe = b.addExecutable(.{
+            .name = "jog-bindgen",
+            .root_module = bindgen_mod,
+        });
+        bindgen_exe.linkLibC();
+        bindgen_exe.linkSystemLibrary("clang");
+        // Distro layouts for libclang (Ubuntu llvm-N, Fedora /usr/include + lib64).
+        bindgen_exe.addIncludePath(.{ .cwd_relative = "/usr/lib/llvm-18/include" });
+        bindgen_exe.addIncludePath(.{ .cwd_relative = "/usr/include" });
+        bindgen_exe.addLibraryPath(.{ .cwd_relative = "/usr/lib/llvm-18/lib" });
+        bindgen_exe.addLibraryPath(.{ .cwd_relative = "/usr/lib64" });
+        bindgen_exe.addLibraryPath(.{ .cwd_relative = "/usr/lib" });
+        b.installArtifact(bindgen_exe);
+    }
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
