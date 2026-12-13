@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main, v2]
+  pull_request:
+
+jobs:
+  build-test:
+    name: build + test + check + examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Build (bindgen off — jog-bindgen needs system libclang)
+        run: zig build -Dbindgen=false
+
+      - name: Unit + race selftest
+        run: zig build test
+
+      - name: jog check std
+        run: |
+          ./zig-out/bin/jog check std/math
+          ./zig-out/bin/jog check std/c
+
+      - name: jog test sample corpus
+        run: ./zig-out/bin/jog test testdata/jog_test_smoke
+
+      - name: testdata/ide JSON surface
+        run: bash scripts/test_ide.sh
+
+      - name: Example build+run sweep (README set)
+        run: bash scripts/examples_smoke.sh
+
+  # wasm smoke deferred (see JOG-002.01 notes): `jog --target wasm32-emscripten`
+  # emits C then shells out to emcc (driver findEmcc: $EMCC → local path → PATH),
+  # so the job needs an emsdk setup step + an output file-exists check. Add once
+  # the harness is verified on a runner:
+  #
+  # wasm-smoke:
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: goto-bus-stop/setup-zig@v2
+  #       with: { version: 0.14.1 }
+  #     - run: zig build -Dbindgen=false
+  #     - uses: mymindstorm/setup-emsdk@v14
+  #     - run: |
+  #         ./zig-out/bin/jog build --target wasm32-emscripten \
+  #           examples/emscripten_hello.jog -o out/emtest
+  #         test -s out/emtest.js || test -s out/emtest.wasm

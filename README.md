@@ -14,6 +14,15 @@ zig build
 ./zig-out/bin/jog roots
 ```
 
+## CI
+
+`.github/workflows/ci.yml` (GitHub Actions, ubuntu-latest): `zig build -Dbindgen=false` → `zig build test`
+→ `jog check std/math std/c` → `jog test testdata/jog_test_smoke` → `scripts/test_ide.sh` → the
+27-example build+run sweep (`scripts/examples_smoke.sh`). Run the sweep locally with
+`bash scripts/examples_smoke.sh` — it uses the tree's `zig-out/bin/jog` (override via `JOG_SMOKE`;
+ambient `$JOG` is ignored so a stale installed binary can't false-fail the gate). Wasm smoke is
+deferred until an emsdk-runner harness is verified (comment in ci.yml).
+
 ## Commands
 
 ```
