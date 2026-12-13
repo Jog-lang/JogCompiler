@@ -142,8 +142,14 @@ fn init(chunk_size: usize): Arena {
     st.head = null
     st.chunk_size = n
     var arena = Arena()
-    arena.state = st as *State?
+    arena.bind(st as *State?)
     return arena
+}
+
+// A fresh State block was built by init, but arena.state is private and
+// may only be written as self.state, so init binds through this method.
+fn *Arena.bind(st: *State?) {
+    self.state = st
 }
 
 // Bumps the arena. A missing arena, or an alignment that is not a power
@@ -192,18 +198,6 @@ fn *Arena.reset() {
         val chunk = at!!
         chunk.used = 0
         at = chunk.next
-    }
-}
-
-// chunk_size 0 means 4096, the same as init. The arena is the Allocator
-// for body. release runs when body returns, including by return from the
-// lambda. alloc inside body still panics when out of memory, and the
-// error it returns is always null.
-fn arena(chunk_size: usize, body: () -> () with mem.Allocator) {
-    var a = init(chunk_size)
-    defer a.release()
-    with (&a) {
-        body()
     }
 }
 
