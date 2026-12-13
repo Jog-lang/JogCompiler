@@ -2763,6 +2763,9 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                 if (indexElemBytes(ctx, ix.base)) |nbytes| {
                     // `v` is a pointer to a multi-word value — copy into the slot.
                     try emitWordCopy(ctx, addr, v, nbytes);
+                } else if (indexElemIsOneWordStruct(ctx, ix.base)) {
+                    // One-word struct element: store the inline word (JOG-002.12).
+                    try emitWordCopy(ctx, addr, v, 8);
                 } else if (indexLoadStoreWidth(ctx, ix.base) == 1) {
                     try ctx.emit(.{ .op = .store8, .src0 = addr, .src1 = v });
                 } else {
@@ -2779,6 +2782,9 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                 if (nbytes > 8) {
                     // `v` is a pointer to a wide value (str/bytes/struct) — copy words in.
                     try emitWordCopy(ctx, addr, v, nbytes);
+                } else if (try fieldIsStructType(ctx, fa.base, fa.name)) {
+                    // One-word struct: store the inline word, not the value header (JOG-002.12).
+                    try emitWordCopy(ctx, addr, v, 8);
                 } else {
                     try ctx.emit(.{ .op = .store, .src0 = addr, .src1 = v });
                 }
@@ -3957,6 +3963,31 @@ fn fieldSizeBytes(ctx: *Ctx, base_expr: *ast.Expr, field: []const u8) LowerError
     return error.UnknownName;
 }
 
+/// True when the field's own type is a struct (JOG-002.12 one-word convention).
+fn fieldIsStructType(ctx: *Ctx, base_expr: *ast.Expr, field: []const u8) LowerError!bool {
+    const tn = try fieldStructName(ctx, base_expr);
+    const hit = findFieldInStruct(ctx, tn, field) orelse return false;
+    return typeExprIsStruct(ctx, hit.ty);
+}
+
+fn typeExprIsStruct(ctx: *Ctx, te: *ast.TypeExpr) bool {
+    const name: []const u8 = switch (te.*) {
+        .name => |n| resolveTypeSubst(ctx, n),
+        .named_app => |na| na.name,
+        else => return false,
+    };
+    return ctx.structs.get(typeNameLeaf(name)) != null;
+}
+
+/// True when indexing holds one-word struct elements (inline word stored, header on read).
+fn indexElemIsOneWordStruct(ctx: *Ctx, base_expr: *ast.Expr) bool {
+    const bm = indexBaseMeta(ctx, base_expr) orelse return false;
+    if (bm.kind == .raw_ptr) return false;
+    if (isSliceHeaderMeta(bm)) return false;
+    if (!ctx.structs.contains(bm.type_name)) return false;
+    return layoutSizeOf(ctx, bm.type_name) <= 8;
+}
+
 fn isFloatTypeName(name: []const u8) bool {
     return std.mem.eql(u8, name, "f64") or std.mem.eql(u8, name, "f32");
 }
@@ -4387,6 +4418,20 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                 try emitWordCopy(ctx, dst, addr, nbytes);
                 return dst;
             }
+            if (indexElemIsOneWordStruct(ctx, ix.base)) {
+                // One-word struct element: header copy (mirrors one-word struct fields).
+                const w = try ctx.fresh();
+                try ctx.emit(.{ .op = .load, .dst = w, .src0 = addr });
+                const sz = try ctx.fresh();
+                try ctx.emit(.{ .op = .iconst, .dst = sz, .aux = 8 });
+                const cid = ctx.callee_map.get("jogrt_ret_alloc").?;
+                const dst = try ctx.fresh();
+                var allo = Inst{ .op = .call, .dst = dst, .aux = cid, .arity = 1 };
+                allo.args[0] = sz;
+                try ctx.emit(allo);
+                try ctx.emit(.{ .op = .store, .src0 = dst, .src1 = w });
+                return dst;
+            }
             const d = try ctx.fresh();
             if (indexLoadStoreWidth(ctx, ix.base) == 1) {
                 try ctx.emit(.{ .op = .load8, .dst = d, .src0 = addr });
@@ -4419,6 +4464,13 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             }
             const ptr = try ctx.fresh();
             try ctx.emit(.{ .op = .lea_slot, .dst = ptr, .src0 = first });
+            const elem_struct_one_word = blk: {
+                if (inferTypeNameFromExpr(ctx, al.elems[0])) |tn| {
+                    const leaf = typeNameLeaf(tn);
+                    if (ctx.structs.contains(leaf)) break :blk layoutSizeOf(ctx, leaf) <= 8;
+                }
+                break :blk false;
+            };
             for (al.elems, 0..) |el, ei| {
                 const val = try lowerExpr(ctx, el);
                 const scale = try ctx.fresh();
@@ -4429,7 +4481,11 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                 try ctx.emit(.{ .op = .mul, .dst = off, .src0 = idx, .src1 = scale });
                 const addr = try ctx.fresh();
                 try ctx.emit(.{ .op = .sub, .dst = addr, .src0 = ptr, .src1 = off });
-                try ctx.emit(.{ .op = .store, .src0 = addr, .src1 = val });
+                if (elem_struct_one_word) {
+                    try emitWordCopy(ctx, addr, val, 8);
+                } else {
+                    try ctx.emit(.{ .op = .store, .src0 = addr, .src1 = val });
+                }
             }
             // Stash array meta via a synthetic name is hard; callers use typed var.
             return ptr;
@@ -4675,6 +4731,21 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                 try emitWordCopy(ctx, d, addr, nbytes);
                 return d;
             }
+            if (try fieldIsStructType(ctx, f.base, f.name)) {
+                // One-word struct field: storage holds the inline word; value use needs
+                // a header copy so value-receiver methods get a valid `self` (JOG-002.12).
+                const d = try ctx.fresh();
+                try ctx.emit(.{ .op = .load, .dst = d, .src0 = addr });
+                const sz = try ctx.fresh();
+                try ctx.emit(.{ .op = .iconst, .dst = sz, .aux = 8 });
+                const cid = ctx.callee_map.get("jogrt_ret_alloc").?;
+                const hdr = try ctx.fresh();
+                var allo = Inst{ .op = .call, .dst = hdr, .aux = cid, .arity = 1 };
+                allo.args[0] = sz;
+                try ctx.emit(allo);
+                try ctx.emit(.{ .op = .store, .src0 = hdr, .src1 = d });
+                return hdr;
+            }
             const d = try ctx.fresh();
             try ctx.emit(.{ .op = .load, .dst = d, .src0 = addr });
             return d;
@@ -4915,6 +4986,9 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                 const nbytes = fieldSlotSizeOf(ctx, fty.?);
                 if (nbytes > 8) {
                     try emitWordCopy(ctx, addr, val, nbytes);
+                } else if (typeExprIsStruct(ctx, fty.?)) {
+                    // One-word struct field: inline word (JOG-002.12).
+                    try emitWordCopy(ctx, addr, val, 8);
                 } else {
                     try ctx.emit(.{ .op = .store, .src0 = addr, .src1 = val });
                 }

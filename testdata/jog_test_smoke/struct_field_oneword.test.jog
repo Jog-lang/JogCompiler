@@ -1,0 +1,130 @@
+import std.testing
+
+// One-word struct field store/load convention (Friction 2026-12-02, JOG-002.12).
+// One-word structs ({ ptr }) stored in fields/array elems must keep ONE
+// convention: inline word on store; a ret_alloc header copy on read.
+// (Tuples already durable-copy the word; locked by a test, not changed.)
+
+struct Inner {
+    ptr: *u8
+}
+
+fn Inner.ok(): i64 {
+    if self.ptr == null {
+        return 0
+    }
+    return 1
+}
+
+fn Inner.raw(): *u8 {
+    return self.ptr
+}
+
+fn *Inner.set_ptr(p: *u8) {
+    self.ptr = p
+}
+
+struct Outer {
+    inner: Inner
+    tag: i64
+}
+
+var probe_byte: u8 = 7
+
+fn make_inner(): Inner {
+    return Inner(ptr: &probe_byte)
+}
+
+fn outer_assign_init(): Outer {
+    var o: Outer
+    o.tag = 1
+    o.inner = make_inner()
+    return o
+}
+
+fn outer_literal_init(): Outer {
+    return Outer(inner: make_inner(), tag: 2)
+}
+
+fn outer_ptr_store(): Outer {
+    var o: Outer
+    o.tag = 3
+    o.inner.set_ptr(&probe_byte)
+    return o
+}
+
+fn tuple_roundtrip(): Inner {
+    val (v, n) = (make_inner(), 9)
+    if n != 9 {
+        return make_inner()
+    }
+    return v
+}
+
+fn array_roundtrip(): Inner {
+    var arr: [2]Inner
+    arr[0] = make_inner()
+    return arr[0]
+}
+
+@test
+fn assignField_valueRecv() with (t: testing.Testing) {
+    val o = outer_assign_init()
+    if !(o.inner.ok() == 1) {
+        t.fail("assignField_valueRecv: value-recv ok != 1\n")
+    }
+}
+
+@test
+fn assignField_rawWord() with (t: testing.Testing) {
+    val o = outer_assign_init()
+    if !(o.inner.raw() == &probe_byte) {
+        t.fail("assignField_rawWord: raw != &probe_byte\n")
+    }
+}
+
+@test
+fn literalField_valueRecv() with (t: testing.Testing) {
+    val o = outer_literal_init()
+    if !(o.inner.ok() == 1) {
+        t.fail("literalField_valueRecv: value-recv ok != 1\n")
+    }
+}
+
+@test
+fn literalField_rawWord() with (t: testing.Testing) {
+    val o = outer_literal_init()
+    if !(o.inner.raw() == &probe_byte) {
+        t.fail("literalField_rawWord: raw != &probe_byte\n")
+    }
+}
+
+@test
+fn pointerRecv_onField() with (t: testing.Testing) {
+    val o = outer_ptr_store()
+    if !(o.inner.raw() == &probe_byte) {
+        t.fail("pointerRecv_onField: raw != &probe_byte\n")
+    }
+}
+
+@test
+fn tupleDestructure_valueRecv() with (t: testing.Testing) {
+    val v = tuple_roundtrip()
+    if !(v.ok() == 1) {
+        t.fail("tupleDestructure_valueRecv: ok != 1\n")
+    }
+    if !(v.raw() == &probe_byte) {
+        t.fail("tupleDestructure_rawWord: raw != &probe_byte\n")
+    }
+}
+
+@test
+fn arrayElem_rawWord() with (t: testing.Testing) {
+    val v = array_roundtrip()
+    if !(v.ok() == 1) {
+        t.fail("arrayElem_valueRecv: ok != 1\n")
+    }
+    if !(v.raw() == &probe_byte) {
+        t.fail("arrayElem_rawWord: raw != &probe_byte\n")
+    }
+}
