@@ -51,7 +51,7 @@ for src in "${examples[@]}"; do
   name="${src%.jog}"
   bin="$OUT/$name"
   log="$OUT/$name.log"
-  if "$JOG" build "examples/$src" -o "$bin" >"$log" 2>&1 && "$bin" >>"$log" 2>&1; then
+  if "$JOG" build "examples/$src" -o "$bin" >"$log" 2>&1 && timeout -k 5 30 "$bin" >>"$log" 2>&1; then
     pass=$((pass + 1))
     printf 'PASS %s\n' "$name"
   else
