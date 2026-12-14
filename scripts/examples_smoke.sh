@@ -43,6 +43,8 @@ examples=(
   if_expr.jog
   defer_break_cont.jog
   defer_enum.jog
+  error_opt.jog
+  error_message.jog
 )
 
 pass=0
