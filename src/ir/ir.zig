@@ -2830,7 +2830,17 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                 }
                 try ctx.emit(.{ .op = .copy, .dst = slot, .src0 = v });
             } else if (ctx.global_map.get(as.name)) |gi| {
-                try ctx.emit(.{ .op = .gstore, .src0 = v, .aux = @intCast(gi) });
+                // JOG-002.19: struct value globals hold the struct inline (read side
+                // is `gaddr`). Copy the layout bytes from the value header, not a bare
+                // `gstore` of the header pointer (same convention as one-word struct
+                // fields, JOG-002.12 / 80cd282; generalizes to multi-word layouts).
+                if (globalStructValueBytes(ctx, gi)) |nbytes| {
+                    const addr = try ctx.fresh();
+                    try ctx.emit(.{ .op = .gaddr, .dst = addr, .aux = @intCast(gi) });
+                    try emitWordCopy(ctx, addr, v, nbytes);
+                } else {
+                    try ctx.emit(.{ .op = .gstore, .src0 = v, .aux = @intCast(gi) });
+                }
             } else {
                 std.debug.print("lower UnknownName assign: {s}\n", .{as.name});
                 return error.UnknownName;
@@ -4037,6 +4047,17 @@ fn indexElemIsOneWordStruct(ctx: *Ctx, base_expr: *ast.Expr) bool {
     if (isSliceHeaderMeta(bm)) return false;
     if (!ctx.structs.contains(bm.type_name)) return false;
     return layoutSizeOf(ctx, bm.type_name) <= 8;
+}
+
+/// Layout bytes of a package struct-value global (JOG-002.19). The read
+/// side is `gaddr` — static storage holds the struct inline, so a store must
+/// copy the layout bytes from the value header, not gstore the header ptr.
+fn globalStructValueBytes(ctx: *Ctx, gi: u32) ?i64 {
+    if (gi >= ctx.globals.len) return null;
+    const g = &ctx.globals[gi];
+    if (!g.is_struct_value or g.type_name.len == 0) return null;
+    if (!ctx.structs.contains(g.type_name)) return null;
+    return layoutSizeOf(ctx, g.type_name);
 }
 
 fn isFloatTypeName(name: []const u8) bool {

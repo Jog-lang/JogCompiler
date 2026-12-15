@@ -1,0 +1,65 @@
+import std.testing
+
+// One-word struct assignment to a module-level global (Friction 2026-12-14,
+// JOG-002.19). Static storage holds the struct value inline (read side is
+// `gaddr`); the store must copy the layout bytes from the value header, not the
+// header pointer (which made `raw_ptr()` read through an extra indirection).
+// One-word and multi-word layouts share the convention.
+
+struct W {
+    private ptr: *u8
+}
+
+fn W.ok(): i64 {
+    if self.ptr == null {
+        return 0
+    }
+    return 1
+}
+
+fn W.raw_ptr(): *u8 {
+    return self.ptr
+}
+
+var gw: W
+
+var probe_byte: u8 = 9
+
+@test
+fn globalAssignNull_word() with (t: testing.Testing) {
+    gw = W(ptr: null)
+    if !(gw.raw_ptr() == null) {
+        t.fail("globalAssignNull: raw_ptr != null\n")
+    }
+    if !(gw.ok() == 0) {
+        t.fail("globalAssignNull: ok != 0\n")
+    }
+}
+
+@test
+fn globalAssignValue_ptr() with (t: testing.Testing) {
+    gw = W(ptr: &probe_byte)
+    if !(gw.raw_ptr() == &probe_byte) {
+        t.fail("globalAssignValue: raw_ptr != &probe_byte\n")
+    }
+    if !(gw.ok() == 1) {
+        t.fail("globalAssignValue: ok != 1\n")
+    }
+}
+
+struct G2 {
+    a: i64
+    b: i64
+}
+
+var g2: G2
+
+@test
+fn globalAssign_multiword() with (t: testing.Testing) {
+    // Whole-struct assignment to a multi-word global must copy the layout bytes
+    // into static storage (a bare gstore of the header pointer left quad 0 = ptr).
+    g2 = G2(a: 11, b: 22)
+    if !(g2.a == 11 && g2.b == 22) {
+        t.fail("globalAssign multiword: a/b wrong\n")
+    }
+}
