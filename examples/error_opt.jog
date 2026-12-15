@@ -1,20 +1,23 @@
-// Builtin `error` + `error?` (optional) — success is null.
+// `error?` (optional) — null is success, a sentinel is failure.
+// Identity compare against std.error sentinels (JOG-002.04).
+
+import std.error as errors
 
 fn mightFail(ok: bool): error? {
     if (ok) {
         return null
     }
-    return 7
+    return errors.ErrNotFound
 }
 
 fn main() {
     val a = mightFail(true)
     val b = mightFail(false)
     if (a == null && b != null) {
-        if (b == 7) {
+        if (b == errors.ErrNotFound && b != errors.ErrIO) {
             print("error opt ok\n")
         } else {
-            panic("code\n")
+            panic("sentinel identity\n")
         }
     } else {
         panic("opt\n")

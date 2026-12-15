@@ -157,7 +157,29 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
     try defineBuiltin(a, &types, "i64", .{ .kind = .i64_ty, .name = "i64", .bits = 64, .unsigned = false });
     try defineBuiltin(a, &types, "f32", .{ .kind = .f32_ty, .name = "f32", .bits = 32, .unsigned = false });
     try defineBuiltin(a, &types, "f64", .{ .kind = .f64_ty, .name = "f64", .bits = 64, .unsigned = false });
-    try defineBuiltin(a, &types, "error", .{ .kind = .i64_ty, .name = "error", .bits = 64, .unsigned = false });
+    // JOG-002.04: `error` is the core interface (core/scalar.jog:
+    // `interface error { fn message(): str }`), not an i64 code. Transitional
+    // builtin until the prelude loads (JOG-95); keep in sync with the `error`
+    // iface registration in src/ir/ir.zig. A unit-declared `interface error`
+    // overwrites it in the decl scan below.
+    {
+        const ti = try a.create(TypeInfo);
+        ti.* = .{ .kind = .iface_struct, .name = "error" };
+        try types.put(a, "error", ti);
+        const str_te = try a.create(ast.TypeExpr);
+        str_te.* = .{ .name = "str" };
+        const stub = try a.create(ast.MethodDecl);
+        stub.* = .{
+            .pointer_recv = false,
+            .type_name = "error",
+            .name = "message",
+            .params = &.{},
+            .contexts = &.{},
+            .ret = str_te,
+            .body = null,
+        };
+        try methods.put(a, "error.message", stub);
+    }
     try defineBuiltin(a, &types, "usize", .{ .kind = .usize_ty, .name = "usize", .bits = 64, .unsigned = true });
     try defineBuiltin(a, &types, "isize", .{ .kind = .i64_ty, .name = "isize", .bits = 64, .unsigned = false });
     try defineBuiltin(a, &types, "str", .{ .kind = .string_ty, .name = "str" });

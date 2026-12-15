@@ -1,0 +1,18 @@
+// err!!.message() — the `error` interface's message(): str dispatch
+// (JOG-002.04). Builds the fat pointer from a sentinel, unwraps, and prints
+// the sentinel's text.
+
+import std.error as errors
+
+fn fail(): error? {
+    return errors.ErrNotFound
+}
+
+fn main() {
+    val e = fail()
+    if e == null {
+        panic("expected error\n")
+    }
+    print(e!!.message())
+    print("\n")
+}

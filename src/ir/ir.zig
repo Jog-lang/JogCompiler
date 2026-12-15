@@ -405,6 +405,17 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
     var enums: std.StringHashMapUnmanaged(EnumInfo) = .{};
     var methods: std.StringHashMapUnmanaged(MethodInfo) = .{}; // "Type.method"
     var ifaces: std.StringHashMapUnmanaged(IfaceInfo) = .{};
+    // JOG-002.04: `error` is the core interface (core/scalar.jog:
+    // `interface error { fn message(): str }`). Transitional builtin until the
+    // prelude loads (JOG-95); keep in sync with src/check/check.zig. A
+    // unit-declared `interface error` overwrites this in the decl scan below.
+    {
+        const str_te = try a.create(ast.TypeExpr);
+        str_te.* = .{ .name = "str" };
+        const ms = try a.alloc(ast.MethodSig, 1);
+        ms[0] = .{ .pointer_recv = false, .name = "message", .params = &.{}, .contexts = &.{}, .ret = str_te };
+        try ifaces.put(a, "error", .{ .methods = ms });
+    }
     var fn_infos: std.StringHashMapUnmanaged(FnInfo) = .{};
     var vtables: std.ArrayListUnmanaged(VTable) = .{};
     var vtable_map: std.StringHashMapUnmanaged(u32) = .{};
@@ -777,6 +788,7 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
                 .self_type = null,
                 .pointer_recv = false,
                 .ret_iface = retIfaceName(&ifaces, fd.ret),
+                .ret_tuple = fd.ret,
             }, &strings, &callees, &callee_map, &structs, &enums, &methods, &ifaces, &fn_infos, &vtables, &vtable_map, &type_infos, &type_info_map, &const_vals, &addr_consts, &global_map, globals.items, &object_map, &import_binds, &type_aliases, &pending_gos, &go_seq, &pending_funcs, &lambda_seq);
             try funcs.append(a, f);
         } else if (d == .method and d.method.body != null and d.method.type_params.len == 0) {
@@ -792,6 +804,7 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
                 .self_type = md.type_name,
                 .pointer_recv = md.pointer_recv,
                 .ret_iface = retIfaceName(&ifaces, md.ret),
+                .ret_tuple = md.ret,
             }, &strings, &callees, &callee_map, &structs, &enums, &methods, &ifaces, &fn_infos, &vtables, &vtable_map, &type_infos, &type_info_map, &const_vals, &addr_consts, &global_map, globals.items, &object_map, &import_binds, &type_aliases, &pending_gos, &go_seq, &pending_funcs, &lambda_seq);
             try funcs.append(a, f);
         }
@@ -807,6 +820,7 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
             .self_type = null,
             .pointer_recv = false,
             .ret_iface = retIfaceName(&ifaces, fd.ret),
+            .ret_tuple = fd.ret,
             .type_subst = &sf.type_subst,
         }, &strings, &callees, &callee_map, &structs, &enums, &methods, &ifaces, &fn_infos, &vtables, &vtable_map, &type_infos, &type_info_map, &const_vals, &addr_consts, &global_map, globals.items, &object_map, &import_binds, &type_aliases, &pending_gos, &go_seq, &pending_funcs, &lambda_seq);
         try funcs.append(a, f);
@@ -821,6 +835,7 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
             .self_type = sm.type_name,
             .pointer_recv = sm.pointer_recv,
             .ret_iface = retIfaceName(&ifaces, sm.ret),
+            .ret_tuple = sm.ret,
             .type_subst = &sm.type_subst,
         }, &strings, &callees, &callee_map, &structs, &enums, &methods, &ifaces, &fn_infos, &vtables, &vtable_map, &type_infos, &type_info_map, &const_vals, &addr_consts, &global_map, globals.items, &object_map, &import_binds, &type_aliases, &pending_gos, &go_seq, &pending_funcs, &lambda_seq) catch |err| {
             // Callback / unsupported bodies (each, map, fold, …) — drop so callers error clearly.
@@ -1528,6 +1543,9 @@ const FnLower = struct {
     pointer_recv: bool,
     /// When set, `return` values are coerced to this interface fat pointer.
     ret_iface: ?[]const u8 = null,
+    /// Declared return TypeExpr (single or tuple) — tuple returns coerce iface
+    /// elements (`(bytes, error?)`) before packing (JOG-002.04).
+    ret_tuple: ?*ast.TypeExpr = null,
     /// Borrowed map for this specialization (`T` → concrete); null = empty.
     type_subst: ?*const std.StringHashMapUnmanaged([]const u8) = null,
     /// JOG-222: go-child capture name → index in the `__env` pointer array.
@@ -1578,6 +1596,9 @@ const Ctx = struct {
     loop_defer_depths: *std.ArrayListUnmanaged(usize),
     /// When set, `return` values are coerced to this interface fat pointer.
     ret_iface: ?[]const u8 = null,
+    /// Declared return TypeExpr (single or tuple) — tuple returns coerce iface
+    /// elements (JOG-002.04); see `FnLower.ret_tuple`.
+    ret_tuple: ?*ast.TypeExpr = null,
     /// Generic method/fn type-param → concrete name (`T` → `i64`). Empty for non-generic.
     type_subst: *const std.StringHashMapUnmanaged([]const u8),
     /// Queued `go { }` bodies to lower as sibling funcs after the parent.
@@ -1736,6 +1757,7 @@ fn lowerFn(
         .defer_stack = &defer_stack,
         .loop_defer_depths = &loop_defer_depths,
         .ret_iface = fl.ret_iface,
+        .ret_tuple = fl.ret_tuple,
         .type_subst = subst_ptr,
         .pending_gos = pending_gos,
         .go_seq = go_seq,
@@ -2621,8 +2643,14 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                     // struct lit / alloc leave meta on temp — copy from init kind via peek
                     sm = inferMetaFromExpr(ctx, init) orelse sm;
                 }
-                // `val n: Named = &d` / `= d` — build a fat iface pointer.
-                if (sm.kind == .iface_ptr and sm.type_name.len > 0) {
+                // `val n: Named = &d` / `= d` — build a fat iface pointer. Also
+                // `val e: error? = &sentinel` — opt_ptr over an iface name needs
+                // the fat pair too, or identity reads the struct header's first
+                // field (tag 0) as null (JOG-002.04).
+                if (sm.type_name.len > 0 and
+                    (sm.kind == .iface_ptr or
+                        (sm.kind == .opt_ptr and ctx.ifaces.contains(sm.type_name))))
+                {
                     v = try maybeCoerceArg(ctx, v, init, vd.ty);
                 }
                 // `var p: *Box = null` is a machine-word pointer. Do not treat it like a
@@ -2810,7 +2838,8 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
         },
         .expr => |e| _ = try lowerExpr(ctx, e),
         .return_stmt => |re| {
-            var ret_slot: u32 = if (re) |e| try lowerExpr(ctx, e) else none;
+            var ret_slot: u32 = none;
+            if (re) |e| ret_slot = try lowerReturnValue(ctx, e);
             if (re != null and ret_slot != none) {
                 if (ctx.ret_iface) |iface| {
                     const concrete = if (re) |e| (inferTypeNameFromExpr(ctx, e) orelse "") else "";
@@ -3063,6 +3092,28 @@ fn inferMetaFromExpr(ctx: *Ctx, e: *ast.Expr) ?SlotMeta {
                 if (ctx.enums.get(f.base.ident)) |ei| {
                     if (ei.has_payload) return .{ .kind = .struct_ptr, .type_name = f.base.ident };
                     return .{ .kind = .scalar, .type_name = f.base.ident };
+                }
+                // `pkg.Name` / `alias.Name` after import — flattened merge exposes
+                // the leaf. Base not bound as a local/global ⇒ import alias (JOG-002.04:
+                // needed so `return errors.ErrNotFound` infers concrete `NotFound`).
+                if (!ctx.meta.contains(f.base.ident) and !ctx.global_map.contains(f.base.ident) and
+                    !ctx.addr_consts.contains(f.base.ident) and !ctx.object_map.contains(f.base.ident) and
+                    !ctx.const_vals.contains(f.base.ident) and ctx.import_binds.contains(f.base.ident))
+                {
+                    if (ctx.addr_consts.get(f.name)) |gi| {
+                        if (gi < ctx.globals.len and ctx.globals[gi].type_name.len > 0)
+                            return .{ .kind = .raw_ptr, .type_name = ctx.globals[gi].type_name, .elem_size = 8 };
+                        return .{ .kind = .raw_ptr, .type_name = f.name, .elem_size = 8 };
+                    }
+                    if (ctx.object_map.get(f.name)) |_|
+                        return .{ .kind = .raw_ptr, .type_name = f.name, .elem_size = 8 };
+                    if (ctx.global_map.get(f.name)) |gi| {
+                        if (gi < ctx.globals.len and ctx.globals[gi].type_name.len > 0)
+                            return .{ .kind = .raw_ptr, .type_name = ctx.globals[gi].type_name, .elem_size = 8 };
+                        return .{ .kind = .raw_ptr, .type_name = f.name, .elem_size = 8 };
+                    }
+                    if (ctx.const_vals.get(f.name)) |cv|
+                        return .{ .kind = .scalar, .type_name = if (cv.is_float) "f64" else "i64" };
                 }
             }
             var base_tn = inferTypeNameFromExpr(ctx, f.base) orelse return null;
@@ -4278,7 +4329,11 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                     if (try lowerEnumEquality(ctx, b.left, b.right, l, r, b.op == .neq)) |eqd| {
                         try ctx.emit(.{ .op = .copy, .dst = d, .src0 = eqd });
                     } else {
-                        try ctx.emit(.{ .op = if (b.op == .eq) .eq else .ne, .dst = d, .src0 = l, .src1 = r });
+                        // JOG-002.04: iface identity compares the data word, not the
+                        // fat-pair pointer — `err == ErrNotFound` must hold.
+                        const lv = try ifaceDataWord(ctx, b.left, l);
+                        const rv = try ifaceDataWord(ctx, b.right, r);
+                        try ctx.emit(.{ .op = if (b.op == .eq) .eq else .ne, .dst = d, .src0 = lv, .src1 = rv });
                     }
                 },
                 .lt => try ctx.emit(.{
@@ -4882,25 +4937,14 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             return result;
         },
         .tuple => |elems| {
+            // Register the count-based tuple struct (layout / destructure fallback).
             const tname = try ensureTupleStruct(ctx.a, ctx.structs, elems.len);
-            const sd = ctx.structs.get(tname) orelse return error.UnknownName;
-            const size: i64 = @intCast(sd.fields.len * 8);
-            const sz = try ctx.fresh();
-            try ctx.emit(.{ .op = .iconst, .dst = sz, .aux = if (size == 0) 8 else size });
-            const cid = ctx.callee_map.get("jogrt_ret_alloc").?;
-            const ptr = try ctx.fresh();
-            var allo = Inst{ .op = .call, .dst = ptr, .aux = cid, .arity = 1 };
-            allo.args[0] = sz;
-            try ctx.emit(allo);
+            _ = ctx.structs.get(tname) orelse return error.UnknownName;
+            const vals = try ctx.a.alloc(u32, elems.len);
             for (elems, 0..) |el, i| {
-                const val = try lowerExpr(ctx, el);
-                const addr = try ctx.fresh();
-                const off_s = try ctx.fresh();
-                try ctx.emit(.{ .op = .iconst, .dst = off_s, .aux = @intCast(i * 8) });
-                try ctx.emit(.{ .op = .add, .dst = addr, .src0 = ptr, .src1 = off_s });
-                try ctx.emit(.{ .op = .store, .src0 = addr, .src1 = val });
+                vals[i] = try lowerExpr(ctx, el);
             }
-            return ptr;
+            return try packTupleWords(ctx, vals);
         },
         .enum_lit => |el| {
             const tname = el.type_name orelse {
@@ -6808,15 +6852,23 @@ fn concreteTypeForIfaceCoerce(ctx: *Ctx, e: *ast.Expr) []const u8 {
 }
 
 /// Coerce a call/assign argument to an iface parameter/local when needed.
+/// `error?` params resolve to `.opt_ptr` over an iface name — a concrete sentinel
+/// (`errors.ErrIO`) must still become a fat pair, else the callee sees the bare
+/// struct header and misreads identity + crashes on `!!.message()` (JOG-002.04).
 fn maybeCoerceArg(ctx: *Ctx, slot: u32, arg: *ast.Expr, want_ty: ?*ast.TypeExpr) LowerError!u32 {
     const ty = want_ty orelse return slot;
     const want_meta = metaForTypeExpr(ctx.a, ty, ctx.structs, ctx.ifaces) catch return slot;
-    if (want_meta.kind != .iface_ptr or want_meta.type_name.len == 0) return slot;
-    // Already an iface value of the right type — pass through.
+    const want_iface =
+        want_meta.kind == .iface_ptr or
+        (want_meta.kind == .opt_ptr and want_meta.type_name.len > 0 and ctx.ifaces.contains(want_meta.type_name));
+    if (!want_iface or want_meta.type_name.len == 0) return slot;
+    // Already an iface/opt-iface value of the right type — pass through.
     if (inferMetaFromExpr(ctx, arg)) |am| {
-        if (am.kind == .iface_ptr and std.mem.eql(u8, am.type_name, want_meta.type_name))
+        if ((am.kind == .iface_ptr or am.kind == .opt_ptr) and std.mem.eql(u8, am.type_name, want_meta.type_name))
             return slot;
     }
+    // A `null` optional arg stays null — coercing 0 into a fat pair breaks null.
+    if (arg.* == .null_lit) return slot;
     const concrete = concreteTypeForIfaceCoerce(ctx, arg);
     if (concrete.len == 0 or std.mem.eql(u8, concrete, want_meta.type_name)) return slot;
     return try coerceToIface(ctx, slot, concrete, want_meta.type_name);
@@ -6840,6 +6892,76 @@ fn ensureTypeInfo(ctx: *Ctx, type_name: []const u8) LowerError!u32 {
     });
     try ctx.type_info_map.put(ctx.a, leaf, idx);
     return idx;
+}
+
+/// Allocate a ret_alloc tuple block and store one word per element. Shared by
+/// `.tuple` expression lowering and multi-value `return` statements (JOG-002.04).
+fn packTupleWords(ctx: *Ctx, vals: []const u32) LowerError!u32 {
+    const size: i64 = @intCast(vals.len * 8);
+    const sz = try ctx.fresh();
+    try ctx.emit(.{ .op = .iconst, .dst = sz, .aux = if (size == 0) 8 else size });
+    const cid = ctx.callee_map.get("jogrt_ret_alloc").?;
+    const ptr = try ctx.fresh();
+    var allo = Inst{ .op = .call, .dst = ptr, .aux = cid, .arity = 1 };
+    allo.args[0] = sz;
+    try ctx.emit(allo);
+    for (vals, 0..) |val, i| {
+        const addr = try ctx.fresh();
+        const off_s = try ctx.fresh();
+        try ctx.emit(.{ .op = .iconst, .dst = off_s, .aux = @intCast(i * 8) });
+        try ctx.emit(.{ .op = .add, .dst = addr, .src0 = ptr, .src1 = off_s });
+        try ctx.emit(.{ .op = .store, .src0 = addr, .src1 = val });
+    }
+    return ptr;
+}
+
+/// Lower a `return` value. When the declared return type is a tuple and any
+/// element is an interface (`return bytes(), errors.ErrNotFound` for
+/// `(bytes, error?)`), coerce that element to its fat pointer before packing
+/// (JOG-002.04). Everything else lowers exactly like `lowerExpr`.
+fn lowerReturnValue(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
+    if (e.* == .tuple) {
+        if (ctx.ret_tuple) |rt| {
+            if (rt.* == .tuple and rt.tuple.len == e.tuple.len) {
+                const vals = try ctx.a.alloc(u32, e.tuple.len);
+                for (e.tuple, 0..) |el, i| {
+                    const v = try lowerExpr(ctx, el);
+                    const want = typeExprName(rt.tuple[i]); // strips `?`
+                    if (el.* != .null_lit and want.len > 0 and ctx.ifaces.contains(want)) {
+                        const concrete = inferTypeNameFromExpr(ctx, el) orelse "";
+                        if (concrete.len > 0 and !std.mem.eql(u8, concrete, want)) {
+                            vals[i] = try coerceToIface(ctx, v, concrete, want);
+                            continue;
+                        }
+                    }
+                    vals[i] = v;
+                }
+                return try packTupleWords(ctx, vals);
+            }
+        }
+    }
+    return try lowerExpr(ctx, e);
+}
+
+/// One side of `==`/`!=`. Interface values are pointers to a `{data, vtable}`
+/// pair; identity compares the data word (offset 0) so `err == ErrNotFound`
+/// works while two coercions of the same sentinel stay equal. Null-guarded: a
+/// null `error?` value (slot 0) must compare as 0 (JOG-002.04).
+fn ifaceDataWord(ctx: *Ctx, e: *ast.Expr, slot: u32) LowerError!u32 {
+    const m = inferMetaFromExpr(ctx, e) orelse return slot;
+    const tn = m.type_name;
+    const is_iface = tn.len > 0 and ctx.ifaces.contains(tn) and
+        (m.kind == .iface_ptr or m.kind == .opt_ptr);
+    if (!is_iface or e.* == .null_lit) return slot;
+    // d = 0; if slot != 0 { d = load(slot) }
+    const d = try ctx.fresh();
+    try ctx.emit(.{ .op = .iconst, .dst = d, .aux = 0 });
+    const jz_i = ctx.insts.items.len;
+    try ctx.emit(.{ .op = .jz, .src0 = slot, .aux = 0 });
+    try ctx.emit(.{ .op = .load, .dst = d, .src0 = slot });
+    const end_pos: i64 = @intCast(ctx.insts.items.len);
+    ctx.insts.items[jz_i].aux = end_pos;
+    return d;
 }
 
 fn coerceToIface(ctx: *Ctx, data_slot: u32, concrete: []const u8, iface_name: []const u8) LowerError!u32 {

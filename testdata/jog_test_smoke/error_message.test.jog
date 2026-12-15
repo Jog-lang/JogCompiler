@@ -1,0 +1,117 @@
+import std.error as errors
+import std.testing
+
+// JOG-002.04: error? sentinels, iface identity, err!!.message(), and
+// propagation through error? params. null is success; a sentinel is failure.
+// No expectPanic (that stub still fails unconditionally — JOG-002.23), so the
+// null-bound cases are positive guards.
+
+fn fail(): error? {
+    return errors.ErrNotFound
+}
+
+fn failIO(): error? {
+    return errors.ErrIO
+}
+
+fn failOOM(): error? {
+    return errors.ErrOutOfMemory
+}
+
+fn passthrough(e: error?): error? {
+    return e
+}
+
+fn div(n: i64, d: i64): (i64, error?) {
+    if d == 0 {
+        return 0, errors.ErrIO
+    }
+    return n / d, null
+}
+
+// User error struct dispatch: any struct with message() implements the error
+// interface; coercion from `&UserError` to an error? must build the fat pair.
+struct UserError {
+    tag: u8
+}
+
+fn UserError.message(): str {
+    return "user error"
+}
+
+var user_error: UserError
+
+fn userFail(): error? {
+    return &user_error
+}
+
+@test
+fn sentinelMessages() with (t: testing.Testing) {
+    t.expectEq(fail()!!.message(), "not found")
+    t.expectEq(failIO()!!.message(), "io error")
+    t.expectEq(failOOM()!!.message(), "out of memory")
+}
+
+@test
+fn userStructDispatch() with (t: testing.Testing) {
+    val e = userFail()
+    t.expectEq(e!!.message(), "user error")
+    // direct init coercion path (var-decl, not fn return)
+    val e2: error? = &user_error
+    t.expectEq(e2!!.message(), "user error")
+}
+
+@test
+fn identityLocks() with (t: testing.Testing) {
+    val e = fail()
+    // identity: == the exact sentinel, != any other sentinel, != null
+    t.expect(e == errors.ErrNotFound)
+    t.expect(e != errors.ErrIO)
+    t.expect(e != errors.ErrOutOfMemory)
+    t.expect(e != null)
+    // a different error? that is null stays null
+    t.expect(failIO() == errors.ErrIO)
+}
+
+@test
+fn nullSuccessPath() with (t: testing.Testing) {
+    val ok: error? = null
+    t.expect(ok == null)
+    t.expect(!(ok != null))
+    val (_, e) = div(10, 2)
+    t.expect(e == null)
+}
+
+@test
+fn multiReturnMessage() with (t: testing.Testing) {
+    val (q, e) = div(10, 0)
+    t.expect(q == 0)
+    t.expect(e != null)
+    t.expectEq(e!!.message(), "io error")
+    // healthy division keeps the error slot null
+    val (q2, e2) = div(21, 3)
+    t.expect(q2 == 7)
+    t.expect(e2 == null)
+}
+
+@test
+fn propagationThroughParam() with (t: testing.Testing) {
+    // a concrete sentinel passed as an error? argument must stay a fat pair
+    // (the callee reads it via iface identity + message), not the raw header.
+    val p = passthrough(errors.ErrIO)
+    t.expect(p != null)
+    t.expect(p == errors.ErrIO)
+    t.expectEq(p!!.message(), "io error")
+    // an existing error? value propagates unchanged
+    val p2 = passthrough(fail())
+    t.expect(p2 == errors.ErrNotFound)
+    t.expect(p2 != errors.ErrIO)
+}
+
+@test
+fn nullBoundGuard() with (t: testing.Testing) {
+    // `e != null` on a null-bound error? is false and must not panic —
+    // this exercises the optional branch without expectPanic (JOG-002.23).
+    val e: error? = null
+    t.expect(!(e != null))
+}
