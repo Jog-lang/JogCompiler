@@ -1,0 +1,20 @@
+import std.testing
+
+// expectPanic regression (JOG-002.23): the body runs inside the runtime hook,
+// a caught panic is success. Nesting via the module-level testing() context
+// (a closure body cannot yet call a method on a captured context value — see
+// Friction 2026-12-17). An uncaught panic still aborts; a body that returns is
+// a recorded failure (see testdata/jog_test_fail).
+
+@test
+fn expectPanic_catches() with (t: testing.Testing) {
+    t.expectPanic(() -> { panic("boom") })
+}
+
+@test
+fn expectPanic_nested() with (t: testing.Testing) {
+    t.expectPanic(() -> {
+        testing().expectPanic(() -> { panic("inner") })
+        panic("outer")
+    })
+}

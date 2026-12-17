@@ -34,6 +34,9 @@ jogrt_argv_base:
 .globl jogrt_envp_base
 jogrt_envp_base:
   .zero 8
+# Linked list of panic-recovery frames (jogrt_panic_call / jogrt_panic).
+jogrt_panic_stack:
+  .zero 8
 
 .text
 
@@ -107,6 +110,10 @@ jogrt_exit:
   mov eax, 231
   syscall
 
+# Panic recovery (`jogrt_panic_call`, JOG-002.23): a linked list of frames on
+# the current OS thread stack. jogrt_panic writes the message, then if a frame
+# is armed it longjmps into jogrt_panic_call (returns 1) instead of exiting.
+# single-threaded by design — expectPanic tests run on the home thread.
 .globl jogrt_panic
 .type jogrt_panic, @function
 jogrt_panic:
@@ -115,9 +122,75 @@ jogrt_panic:
   mov edi, 2
   mov eax, 1
   syscall
+  # panic recovery: jump into the armed frame, return 1 from jogrt_panic_call.
+  mov rax, qword ptr [rip + jogrt_panic_stack]
+  test rax, rax
+  jz 1f
+  mov rsp, qword ptr [rax + 0x38]
+  mov rax, qword ptr [rax + 0x40]
+  jmp rax
+1:
   mov edi, 1
   mov eax, 231
   syscall
+
+# int jogrt_panic_call(body: *void) — body is a closure pair {code, env} where
+# env is the slot 8 bytes before the pair pointer (lowerFnPtrCall convention):
+# code = [body], env = [body - 8]. Calls code(env) when env != 0 (closure),
+# code() when bare. Returns 0 if the body returned, 1 if it panicked.
+# Frame (0x48 bytes): prev, rbx, rbp, r12, r13, r14, r15, saved rsp, saved rip.
+.globl jogrt_panic_call
+.type jogrt_panic_call, @function
+jogrt_panic_call:
+  sub rsp, 0x48
+  mov qword ptr [rsp + 0x08], rbx
+  mov qword ptr [rsp + 0x10], rbp
+  mov qword ptr [rsp + 0x18], r12
+  mov qword ptr [rsp + 0x20], r13
+  mov qword ptr [rsp + 0x28], r14
+  mov qword ptr [rsp + 0x30], r15
+  mov qword ptr [rsp + 0x38], rsp
+  lea rax, [rip + .Lpcall_resume]
+  mov qword ptr [rsp + 0x40], rax
+  mov rax, qword ptr [rip + jogrt_panic_stack]
+  mov qword ptr [rsp + 0x00], rax
+  mov qword ptr [rip + jogrt_panic_stack], rsp
+  mov rcx, rdi
+  mov rbx, qword ptr [rcx]
+  mov rdx, qword ptr [rcx - 0x08]
+  test rdx, rdx
+  jz 2f
+  mov rdi, rdx
+  call rbx
+  jmp 3f
+2:
+  call rbx
+3:
+  # normal return: pop frame, restore callee-saved, return 0
+  mov rax, qword ptr [rsp + 0x00]
+  mov qword ptr [rip + jogrt_panic_stack], rax
+  mov rbx, qword ptr [rsp + 0x08]
+  mov rbp, qword ptr [rsp + 0x10]
+  mov r12, qword ptr [rsp + 0x18]
+  mov r13, qword ptr [rsp + 0x20]
+  mov r14, qword ptr [rsp + 0x28]
+  mov r15, qword ptr [rsp + 0x30]
+  add rsp, 0x48
+  xor eax, eax
+  ret
+.Lpcall_resume:
+  # longjmp target: rsp already = saved rsp (frame base), restore and return 1.
+  mov rax, qword ptr [rsp + 0x00]
+  mov qword ptr [rip + jogrt_panic_stack], rax
+  mov rbx, qword ptr [rsp + 0x08]
+  mov rbp, qword ptr [rsp + 0x10]
+  mov r12, qword ptr [rsp + 0x18]
+  mov r13, qword ptr [rsp + 0x20]
+  mov r14, qword ptr [rsp + 0x28]
+  mov r15, qword ptr [rsp + 0x30]
+  add rsp, 0x48
+  mov eax, 1
+  ret
 
 .globl jogrt_alloc
 .type jogrt_alloc, @function

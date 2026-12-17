@@ -29,14 +29,65 @@ struct Test {
 var test_value: Test
 var failures: i32 = 0
 
+// JOG-002.21 per-test JSON: the driver calls set_json(1) first in --json mode,
+// note() records each test's name + failure snapshot, report() closes the last
+// record. Records are "jog:test: <name> <0|1>" lines on stdout; the driver
+// parses them and renders {name,file,line,status}. The name lives in an object
+// array field (bare `var` array globals get 1-quad storage, see struct-fixed
+// array regression JOG-002.20; object array fields are the proven path).
+var json_emit: i32 = 0
+var have_prev: i32 = 0
+object NameBuf {
+    b: [128]byte
+}
+var cur_name_len: usize = 0
+var prev_fail_snapshot: i32 = 0
+
+fn set_json(on: i32) {
+    json_emit = on
+}
+
 fn testing(): Testing {
     return &test_value
 }
 
 fn note(name: str) {
-    // v2: package `str` vars need literal init and `.len` field meta is incomplete.
-    // The harness still calls note; failure lines omit the test name for now.
-    if name.len == 0 {
+    // Close the previous test's record before starting this one.
+    if json_emit != 0 && have_prev != 0 {
+        emit_record()
+    }
+    cur_name_len = name.len
+    if cur_name_len > 128 {
+        cur_name_len = 128
+    }
+    for i in 0 as usize..cur_name_len {
+        NameBuf.b[i] = name.ptr[i]
+    }
+    prev_fail_snapshot = failures
+    have_prev = 1
+}
+
+// Emit "jog:test: <name> <0|1>\n" to stdout for the just-finished test.
+private fn emit_record() {
+    var buf: [160]byte
+    val p = &buf
+    var at: usize = 0
+    at = write_str(p, at, "jog:test: ")
+    for i in 0 as usize..cur_name_len {
+        p[at + i] = NameBuf.b[i]
+    }
+    at = at + cur_name_len
+    if failures - prev_fail_snapshot == 0 {
+        at = write_str(p, at, " 0\n")
+    } else {
+        at = write_str(p, at, " 1\n")
+    }
+    p_stdout(p, at)
+}
+
+// Write raw bytes to stdout (fd 1). The harness otherwise speaks to stderr.
+private fn p_stdout(p: *u8, len: usize) {
+    if !c.jogrt_write(1, p as *const void?, len) {
     }
 }
 
@@ -89,6 +140,10 @@ private fn write_i32(p: *u8, at: usize, n: i32): usize {
 }
 
 fn report(ran: i32) {
+    if json_emit != 0 && have_prev != 0 {
+        emit_record()
+        have_prev = 0
+    }
     var raw: [80]byte
     // Open slice `raw[..]` / `&raw[0]` still limited on v2; `&raw` is the array data pointer.
     val p = &raw
@@ -138,11 +193,14 @@ fn Test.fatal(msg: str) {
 }
 
 fn Test.expectPanic(body: () -> ()) {
-    // v2: closure / fn-type call lowering is incomplete — do not invoke `body`.
-    // Suites that need expectPanic will see a recorded failure until panic-call lands.
-    failures = failures + 1
-    note_fail()
-    eprint("fail\n")
+    // Runs the closure inside jogrt_panic_call; a panic inside is caught and
+    // returns 1 (message still printed by jogrt_panic). Any other return means
+    // the body did not panic — record a failure.
+    if c.jogrt_panic_call(body as *void) == 0 {
+        failures = failures + 1
+        note_fail()
+        eprint("fail: expected panic, body returned\n")
+    }
 }
 
 fn finish() {
