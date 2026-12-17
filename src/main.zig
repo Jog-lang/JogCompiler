@@ -189,6 +189,8 @@ pub fn main() !void {
         var path: []const u8 = ".";
         var saw_path = false;
         var all = false;
+        var json = false;
+        var filter_flag: ?[]const u8 = null;
         var fuzz_target: ?[]const u8 = null;
         var fuzz_iters: u32 = 0;
         var fuzz_seed: u64 = 1;
@@ -205,7 +207,7 @@ pub fn main() !void {
         while (args.next()) |a| {
             if (std.mem.eql(u8, a, "--all")) {
                 if (all or saw_path) {
-                    try stderr.writeAll("usage: jog test [package | --all] [--fuzz name] [--fuzz-iters n] [--module name=dir ...] [--libdir dir | -L dir ...]\n");
+                    try stderr.writeAll("usage: jog test [package | --all] [--fuzz name] [--fuzz-iters n] [--fuzz-seed n] [--json] [--filter substr] [--module name=dir ...] [--libdir dir | -L dir ...]\n");
                     std.process.exit(2);
                 }
                 all = true;
@@ -270,6 +272,15 @@ pub fn main() !void {
                 try libdirs.append(allocator, a["--libdir=".len..]);
             } else if (std.mem.startsWith(u8, a, "-L") and a.len > 2) {
                 try libdirs.append(allocator, a[2..]);
+            } else if (std.mem.eql(u8, a, "--json")) {
+                json = true;
+            } else if (std.mem.eql(u8, a, "--filter")) {
+                filter_flag = args.next() orelse {
+                    try stderr.writeAll("test: --filter needs a substring\n");
+                    std.process.exit(2);
+                };
+            } else if (std.mem.startsWith(u8, a, "--filter=")) {
+                filter_flag = a["--filter=".len..];
             } else if (std.mem.startsWith(u8, a, "-")) {
                 try stderr.print("test: unknown flag {s}\n", .{a});
                 std.process.exit(2);
@@ -277,7 +288,7 @@ pub fn main() !void {
                 path = a;
                 saw_path = true;
             } else {
-                try stderr.writeAll("usage: jog test [package | --all] [--fuzz name] [--fuzz-iters n] [--module name=dir ...] [--libdir dir | -L dir ...]\n");
+                try stderr.writeAll("usage: jog test [package | --all] [--fuzz name] [--fuzz-iters n] [--fuzz-seed n] [--json] [--filter substr] [--module name=dir ...] [--libdir dir | -L dir ...]\n");
                 std.process.exit(2);
             }
         }
@@ -287,6 +298,8 @@ pub fn main() !void {
             .fuzz_target = fuzz_target,
             .fuzz_iters = fuzz_iters,
             .fuzz_seed = fuzz_seed,
+            .json = json,
+            .filter = filter_flag,
         }, stdout);
         return;
     }

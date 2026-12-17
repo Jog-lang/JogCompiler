@@ -1,0 +1,8 @@
+// expectPanic whose body does not panic must record a failure (JOG-002.23).
+
+import std.testing
+
+@test
+fn expectsPanicButReturns() with (t: testing.Testing) {
+    t.expectPanic(() -> { }) // body returns → failure
+}

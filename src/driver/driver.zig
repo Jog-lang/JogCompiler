@@ -911,6 +911,11 @@ pub fn cmdSymbols(allocator: std.mem.Allocator, path: []const u8, json: bool, wr
         if (json) {
             var buf: std.ArrayListUnmanaged(u8) = .{};
             defer buf.deinit(allocator);
+            const is_test: bool = switch (d) {
+                .fn_decl => |f| f.is_test,
+                .actual_fn => |f| f.is_test,
+                else => false,
+            };
             try std.json.stringify(.{
                 .name = name,
                 .kind = kind,
@@ -918,6 +923,7 @@ pub fn cmdSymbols(allocator: std.mem.Allocator, path: []const u8, json: bool, wr
                 .column = col,
                 .end_line = line,
                 .end_column = col + @as(u32, @intCast(name.len)),
+                .is_test = is_test,
             }, .{}, buf.writer(allocator));
             try writer.writeAll(buf.items);
             try writer.writeAll("\n");
@@ -1284,11 +1290,16 @@ pub const TestOptions = struct {
     /// Iteration cap for `--fuzz` (0 = default 200). Spec is "until stopped"; agents use a cap.
     fuzz_iters: u32 = 0,
     fuzz_seed: u64 = 1,
+    /// Emit per-test JSON (`jog test --json`): {name, file, line, status} records.
+    json: bool = false,
+    /// Run only tests whose names contain this substring (`jog test --filter substr`).
+    filter: ?[]const u8 = null,
 };
 
 const TestFn = struct {
     name: []const u8,
     ncontexts: usize,
+    line: u32,
 };
 
 fn findTestDirForName(unit: *const Unit, name: []const u8) []const u8 {
@@ -1377,7 +1388,10 @@ pub fn cmdTest(allocator: std.mem.Allocator, path: []const u8, opts: TestOptions
         };
         if (fd) |f| {
             if (!f.is_test or f.body == null) continue;
-            try tests.append(allocator, .{ .name = f.name, .ncontexts = f.contexts.len });
+            if (opts.filter) |filt| {
+                if (std.mem.indexOf(u8, f.name, filt) == null) continue;
+            }
+            try tests.append(allocator, .{ .name = f.name, .ncontexts = f.contexts.len, .line = f.line });
         }
     }
 
@@ -1411,6 +1425,11 @@ pub fn cmdTest(allocator: std.mem.Allocator, path: []const u8, opts: TestOptions
     var harness_src: std.ArrayListUnmanaged(u8) = .{};
     defer harness_src.deinit(allocator);
     try harness_src.appendSlice(allocator, "fn main() {\n");
+    if (opts.json) {
+        // JOG-002.21: testing.jog emits jog:test: <name> <0|1> records to stdout
+        // when set_json(1) is called first; the driver renders them as JSON.
+        try harness_src.appendSlice(allocator, "  set_json(1)\n");
+    }
     var ran: usize = 0;
     for (tests.items) |t| {
         try harness_src.writer(allocator).print("  note(\"{s}\")\n", .{t.name});
@@ -1447,12 +1466,18 @@ pub fn cmdTest(allocator: std.mem.Allocator, path: []const u8, opts: TestOptions
     try buildAndRunHarness(allocator, path, &unit, harness_src.items, .{
         .fuzz_instrument = false,
         .cli_libdirs = opts.cli_libdirs,
+        .json = opts.json,
+        .tests = tests.items,
     }, writer);
 }
 
 const HarnessBuildOpts = struct {
     fuzz_instrument: bool,
     cli_libdirs: []const []const u8,
+    /// JOG-002.21: render jog:test: records from harness stdout as JSON objects.
+    json: bool = false,
+    /// Test names/lines in the run order the harness notes; used for JSON `line`.
+    tests: []const TestFn = &.{},
 };
 
 fn injectFuzzExtern(allocator: std.mem.Allocator, decls: *std.ArrayListUnmanaged(ast.Decl)) !void {
@@ -1548,17 +1573,65 @@ fn buildAndRunHarness(
     const captured = run_result.stdout;
     const run_code = run_result.code;
     defer allocator.free(captured);
-    try writer.writeAll(captured);
+    if (hopts.json) {
+        try emitTestJson(allocator, path, captured, hopts.tests, writer);
+    } else {
+        try writer.writeAll(captured);
+    }
 
     var status: u8 = run_code;
     if (run_code != 0) {
-        try writer.print("error: test exited with status {d}\n", .{run_code});
+        if (hopts.json) {
+            try std.io.getStdErr().writer().print("error: test exited with status {d}\n", .{run_code});
+        } else {
+            try writer.print("error: test exited with status {d}\n", .{run_code});
+        }
     }
     if (expects.len > 0 and !expectsMatch(allocator, expects, captured, writer)) {
         try writer.writeAll("error: test output did not match // expect: lines\n");
         if (status == 0) status = 1;
     }
     if (status != 0) std.process.exit(status);
+}
+
+/// Render the harness's `jog:test: <name> <0|1>` stdout records as JSON objects
+/// (JOG-002.21): one object per line, `{name, file, line, status}`, like
+/// `jog symbols --json`. A record's `0/1` is whether that test recorded any
+/// failures since note() took its snapshot. Unknown names (e.g. fuzz seeds)
+/// emit with line 0.
+fn emitTestJson(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    captured: []const u8,
+    tests: []const TestFn,
+    writer: anytype,
+) !void {
+    var it = std.mem.splitScalar(u8, captured, '\n');
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "jog:test: ")) continue;
+        const rest = line["jog:test: ".len..];
+        // rest = "<name> <0|1>"
+        const sp = std.mem.lastIndexOfScalar(u8, rest, ' ') orelse continue;
+        const name = rest[0..sp];
+        const status: []const u8 = if (sp + 1 < rest.len and rest[sp + 1] == '1') "failed" else "passed";
+        var line_no: u32 = 0;
+        for (tests) |t| {
+            if (std.mem.eql(u8, t.name, name)) {
+                line_no = t.line;
+                break;
+            }
+        }
+        var buf: std.ArrayListUnmanaged(u8) = .{};
+        defer buf.deinit(allocator);
+        try std.json.stringify(.{
+            .name = name,
+            .file = path,
+            .line = line_no,
+            .status = status,
+        }, .{}, buf.writer(allocator));
+        try writer.writeAll(buf.items);
+        try writer.writeAll("\n");
+    }
 }
 
 fn runFuzzMode(
@@ -1987,4 +2060,3 @@ pub fn usage(writer: anytype) !void {
         \\
     );
 }
-
