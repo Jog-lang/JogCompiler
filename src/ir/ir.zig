@@ -2232,12 +2232,18 @@ fn topLevelFieldSlotBytes(structs: *std.StringHashMapUnmanaged(StructInfo), te: 
         .array => |arr| blk: {
             // JOG-002.20: inline C layout — reserve len * elem bytes (align 8).
             // Must agree with `arrayElemBytes` (str/bytes keep 16-byte headers,
-            // nested arrays recurse the same slot math; structs stay 8).
+            // nested arrays recurse the same slot math; JOG-002.28 structs use
+            // their layout size).
             const es: i64 = switch (arr.elem.*) {
                 .name => |n| blk2: {
                     const leaf = typeNameLeaf(n);
                     if (std.mem.eql(u8, leaf, "byte") or std.mem.eql(u8, leaf, "u8") or std.mem.eql(u8, leaf, "bool")) break :blk2 1;
                     if (std.mem.eql(u8, leaf, "str") or std.mem.eql(u8, leaf, "bytes")) break :blk2 16;
+                    if (structs.get(leaf)) |sd| {
+                        var t: i64 = 0;
+                        for (sd.fields) |f| t += topLevelFieldSlotBytes(structs, f.ty);
+                        break :blk2 if (t == 0) @as(i64, 8) else t;
+                    }
                     break :blk2 8;
                 },
                 .array => topLevelFieldSlotBytes(structs, arr.elem),
@@ -2409,13 +2415,21 @@ fn metaForTypeExpr(a: std.mem.Allocator, te: *ast.TypeExpr, structs: *std.String
             return .{ .kind = .raw_ptr, .type_name = pointee, .elem_size = es };
         },
         .array => |arr| {
+            // JOG-002.27/28: size by element KIND, not the stripped leaf name.
+            // Pointer/optional elements are words ([4]*byte stride 8, not 1);
+            // struct elements use their layout size ([N]Wide, not 8).
             const en = try resolveRetName(a, structs, arr.elem);
-            const es: u32 = if (std.mem.eql(u8, en, "byte") or std.mem.eql(u8, en, "u8") or std.mem.eql(u8, en, "bool"))
-                1
-            else if (std.mem.eql(u8, en, "str") or std.mem.eql(u8, en, "bytes"))
-                16
-            else
-                8;
+            const es: u32 = switch (arr.elem.*) {
+                .pointer, .pointer_const, .optional, .slice_view => 8,
+                .array => @intCast(topLevelFieldSlotBytes(structs, arr.elem)),
+                .name => blk: {
+                    if (std.mem.eql(u8, en, "byte") or std.mem.eql(u8, en, "u8") or std.mem.eql(u8, en, "bool")) break :blk 1;
+                    if (std.mem.eql(u8, en, "str") or std.mem.eql(u8, en, "bytes")) break :blk 16;
+                    if (structs.get(typeNameLeaf(en)) != null) break :blk @intCast(topLevelFieldSlotBytes(structs, arr.elem));
+                    break :blk 8;
+                },
+                else => 8,
+            };
             return .{
                 .kind = .array_ptr,
                 .type_name = en,
@@ -2615,41 +2629,21 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                 }
             }
             if (sm.kind == .array_ptr and sm.array_len > 0) {
-                const is_byte = std.mem.eql(u8, sm.type_name, "byte") or std.mem.eql(u8, sm.type_name, "u8") or std.mem.eql(u8, sm.type_name, "bool");
-                if (is_byte) {
-                    // Dense packed bytes: heap buffer, upward index, stride 1.
-                    const sz = try ctx.fresh();
-                    try ctx.emit(.{ .op = .iconst, .dst = sz, .aux = @intCast(sm.array_len) });
-                    const cid = ctx.callee_map.get("jogrt_alloc").?;
-                    const ptr = try ctx.fresh();
-                    var allo = Inst{ .op = .call, .dst = ptr, .aux = cid, .arity = 1 };
-                    allo.args[0] = sz;
-                    try ctx.emit(allo);
-                    var sm2 = sm;
-                    sm2.elem_size = 1;
-                    sm2.kind = .array_ptr;
-                    try ctx.slots.put(ctx.a, vd.name, ptr);
-                    try ctx.meta.put(ctx.a, vd.name, sm2);
-                    if (vd.init) |init| {
-                        const v = try lowerExpr(ctx, init);
-                        try ctx.emit(.{ .op = .copy, .dst = ptr, .src0 = v });
-                    }
-                    return;
-                }
-                // One stack slot per element (8-byte frame slots).
-                const first = try ctx.fresh();
-                try ctx.emit(.{ .op = .iconst, .dst = first, .aux = 0 });
-                var i: u64 = 1;
-                while (i < sm.array_len) : (i += 1) {
-                    const s = try ctx.fresh();
-                    try ctx.emit(.{ .op = .iconst, .dst = s, .aux = 0 });
-                }
+                // JOG-002.27/28: any fixed-array local is a heap buffer of
+                // len * elem_size. elem_size comes from metaForTypeExpr
+                // (word pointers 8, layout-sized structs, dense bytes 1),
+                // so stride and load/store width line up with the element.
+                // Was: byte-typed arrays (by peeled name) only + one 8-byte
+                // stack slot per element.
+                const sz = try ctx.fresh();
+                try ctx.emit(.{ .op = .iconst, .dst = sz, .aux = @intCast(@as(u64, sm.array_len) * sm.elem_size) });
+                const cid = ctx.callee_map.get("jogrt_alloc").?;
                 const ptr = try ctx.fresh();
-                try ctx.emit(.{ .op = .lea_slot, .dst = ptr, .src0 = first });
-                var sm2 = sm;
-                sm2.elem_size = 8;
+                var allo = Inst{ .op = .call, .dst = ptr, .aux = cid, .arity = 1 };
+                allo.args[0] = sz;
+                try ctx.emit(allo);
                 try ctx.slots.put(ctx.a, vd.name, ptr);
-                try ctx.meta.put(ctx.a, vd.name, sm2);
+                try ctx.meta.put(ctx.a, vd.name, sm);
                 if (vd.init) |init| {
                     const v = try lowerExpr(ctx, init);
                     try ctx.emit(.{ .op = .copy, .dst = ptr, .src0 = v });
@@ -2820,7 +2814,15 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                     try ctx.emit(.{ .op = .store, .src0 = addr, .src1 = v });
                 }
             } else if (as.field) |fa| {
-                const base = try lowerExpr(ctx, fa.base);
+                const base = if (fa.base.* == .index) blk: {
+                    // JOG-002.28: `arr[i].f = v` must write into the element
+                    // storage. lowerExpr on a wide/one-word element returns a
+                    // fresh ret_alloc header copy — a field store to that temp
+                    // is discarded.
+                    const ix = fa.base.index;
+                    try maybeBoundsCheck(ctx, ix.base, ix.index);
+                    break :blk try lowerIndexAddr(ctx, ix.base, ix.index);
+                } else try lowerExpr(ctx, fa.base);
                 const off = try fieldOffset(ctx, fa.base, fa.name);
                 const addr = try ctx.fresh();
                 const off_s = try ctx.fresh();
@@ -3430,6 +3432,8 @@ fn indexLoadStoreWidth(ctx: *Ctx, base_expr: *ast.Expr) u32 {
             const stride = sliceHeaderElemStride(ctx, m);
             return if (stride == 1) 1 else 8;
         }
+        // JOG-002.27: width follows the array element size ([N]*byte is 8).
+        if (m.kind == .array_ptr) return if (m.elem_size == 1) @as(u32, 1) else 8;
         if (std.mem.eql(u8, m.type_name, "byte") or std.mem.eql(u8, m.type_name, "u8") or std.mem.eql(u8, m.type_name, "bool"))
             return 1;
     }
@@ -5874,8 +5878,8 @@ fn arrayElemBytes(ctx: *Ctx, elem: *ast.TypeExpr) i64 {
         .name => |n| blk: {
             const leaf = typeNameLeaf(resolveTypeSubst(ctx, n));
             if (std.mem.eql(u8, leaf, "byte") or std.mem.eql(u8, leaf, "u8") or std.mem.eql(u8, leaf, "bool")) break :blk 1;
-            // Reserve int-sized slots (u32/f32 …) are 8-byte fields; the array
-            // keeps C layout via the element stride, so use the intro'd size.
+            // JOG-002.28: struct elements use their layout size, not 8.
+            if (ctx.structs.contains(leaf)) break :blk layoutSizeOf(ctx, leaf);
             break :blk if (std.mem.eql(u8, leaf, "str") or std.mem.eql(u8, leaf, "bytes")) @as(i64, 16) else 8;
         },
         .optional, .pointer, .pointer_const, .slice_view => 8,
