@@ -508,7 +508,10 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
                     try structs.put(a, sd.name, .{ .fields = sd.fields });
                     if (sd.is_object) {
                         // One static multi-slot instance (no heap). Zero-init BSS-like .data.
-                        const nquads: u32 = @intCast(@max(sd.fields.len, 1));
+                        // JOG-002.20: reserve the full inline layout incl. fixed-array bytes.
+                        var onbytes: i64 = 0;
+                        for (sd.fields) |f| onbytes += topLevelFieldSlotBytes(&structs, f.ty);
+                        const nquads: u32 = @intCast(@max(@divTrunc(onbytes + 7, 8), 1));
                         const idx: u32 = @intCast(globals.items.len);
                         try globals.append(a, .{
                             .name = try a.dupe(u8, sd.name),
@@ -2226,6 +2229,23 @@ fn topLevelFieldSlotBytes(structs: *std.StringHashMapUnmanaged(StructInfo), te: 
         .named_app => 8, // generic instance size resolved later; one word placeholder
         .optional, .pointer, .pointer_const => 8,
         .slice_view => 16,
+        .array => |arr| blk: {
+            // JOG-002.20: inline C layout — reserve len * elem bytes (align 8).
+            // Must agree with `arrayElemBytes` (str/bytes keep 16-byte headers,
+            // nested arrays recurse the same slot math; structs stay 8).
+            const es: i64 = switch (arr.elem.*) {
+                .name => |n| blk2: {
+                    const leaf = typeNameLeaf(n);
+                    if (std.mem.eql(u8, leaf, "byte") or std.mem.eql(u8, leaf, "u8") or std.mem.eql(u8, leaf, "bool")) break :blk2 1;
+                    if (std.mem.eql(u8, leaf, "str") or std.mem.eql(u8, leaf, "bytes")) break :blk2 16;
+                    break :blk2 8;
+                },
+                .array => topLevelFieldSlotBytes(structs, arr.elem),
+                else => 8,
+            };
+            const bytes = @as(i64, @intCast(arr.len)) * es;
+            break :blk (bytes + 7) & ~@as(i64, 7);
+        },
         .tuple => |elems| blk: {
             var t: i64 = 0;
             for (elems) |e| t += topLevelFieldSlotBytes(structs, e);
@@ -3543,6 +3563,34 @@ fn indexStride(ctx: *Ctx, base_expr: *ast.Expr) u32 {
 }
 
 fn lowerIndexAddr(ctx: *Ctx, base_expr: *ast.Expr, index_expr: *ast.Expr) LowerError!u32 {
+    // JOG-002.20: fixed-array struct/object fields are INLINE C storage — the
+    // element base IS the field address, indexed upward at elem stride. The
+    // generic meta path would take a stored pointer (or a wide-field header
+    // copy) and index into that, misaddressing reads and losing index writes.
+    if (base_expr.* == .field) {
+        const ff = base_expr.field;
+        // Resolution gaps (complex base exprs) fall through to the generic path —
+        // this must not newly fail where the old meta path compiled.
+        if (fieldIsFixedArray(ctx, ff.base, ff.name) catch false) {
+            const base = try lowerExpr(ctx, ff.base);
+            const coff = try fieldOffset(ctx, ff.base, ff.name);
+            const ftn = try fieldStructName(ctx, ff.base);
+            const hit = findFieldInStruct(ctx, ftn, ff.name) orelse return error.UnknownName;
+            const es = arrayElemBytes(ctx, hit.ty.array.elem);
+            const idx = try lowerExpr(ctx, index_expr);
+            const field_addr = try ctx.fresh();
+            const off_s = try ctx.fresh();
+            try ctx.emit(.{ .op = .iconst, .dst = off_s, .aux = coff });
+            try ctx.emit(.{ .op = .add, .dst = field_addr, .src0 = base, .src1 = off_s });
+            const scale = try ctx.fresh();
+            try ctx.emit(.{ .op = .iconst, .dst = scale, .aux = es });
+            const off = try ctx.fresh();
+            try ctx.emit(.{ .op = .mul, .dst = off, .src0 = idx, .src1 = scale });
+            const addr = try ctx.fresh();
+            try ctx.emit(.{ .op = .add, .dst = addr, .src0 = field_addr, .src1 = off });
+            return addr;
+        }
+    }
     // Stack i64 arrays: base - i*8. Packed bytes / raw ptr / slice `.ptr`: base + i*stride.
     const idx = try lowerExpr(ctx, index_expr);
     const stride = indexStride(ctx, base_expr);
@@ -4019,6 +4067,14 @@ fn fieldIsStructType(ctx: *Ctx, base_expr: *ast.Expr, field: []const u8) LowerEr
     const tn = try fieldStructName(ctx, base_expr);
     const hit = findFieldInStruct(ctx, tn, field) orelse return false;
     return typeExprIsStruct(ctx, hit.ty);
+}
+
+/// True when the field's own type is a fixed array `[N]T` (JOG-002.20 inline
+/// storage) — NOT a `.ptr`/pack access, whose field type is a pointer.
+fn fieldIsFixedArray(ctx: *Ctx, base_expr: *ast.Expr, field: []const u8) LowerError!bool {
+    const tn = try fieldStructName(ctx, base_expr);
+    const hit = findFieldInStruct(ctx, tn, field) orelse return false;
+    return hit.ty.* == .array;
 }
 
 fn typeExprIsStruct(ctx: *Ctx, te: *ast.TypeExpr) bool {
@@ -5022,11 +5078,66 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                     off += fieldSlotSizeOf(ctx, f.ty);
                 }
                 if (!found) return error.UnknownName;
-                const val = try lowerExpr(ctx, flit.value);
                 const addr = try ctx.fresh();
                 const off_s = try ctx.fresh();
                 try ctx.emit(.{ .op = .iconst, .dst = off_s, .aux = off });
                 try ctx.emit(.{ .op = .add, .dst = addr, .src0 = ptr, .src1 = off_s });
+                if (fty.?.* == .array) {
+                    // JOG-002.20: fixed-array fields are INLINE — store the literal
+                    // elements at addr + i*es (upward), matching the index path and
+                    // the struct layout. Not a pointer to a buffer.
+                    if (flit.value.* == .array_lit) {
+                        const es = arrayElemBytes(ctx, fty.?.array.elem);
+                        for (flit.value.array_lit.elems, 0..) |el, ei| {
+                            const ev = try lowerExpr(ctx, el);
+                            const eaddr = try ctx.fresh();
+                            const eoff = try ctx.fresh();
+                            try ctx.emit(.{ .op = .iconst, .dst = eoff, .aux = @as(i64, @intCast(ei)) * es });
+                            try ctx.emit(.{ .op = .add, .dst = eaddr, .src0 = addr, .src1 = eoff });
+                            if (es == 1) {
+                                try ctx.emit(.{ .op = .store8, .src0 = eaddr, .src1 = ev });
+                            } else {
+                                try ctx.emit(.{ .op = .store, .src0 = eaddr, .src1 = ev });
+                            }
+                        }
+                    } else {
+                        // Non-literal source: copy elements from a fixed array of
+                        // matching length and stride; anything else is a loud error,
+                        // never a silent drop (check does not validate field types).
+                        const val = try lowerExpr(ctx, flit.value);
+                        const bm = inferMetaFromExpr(ctx, flit.value) orelse {
+                            std.debug.print("lower TypeError struct_lit array field {s}: unsupported source\n", .{flit.name});
+                            return error.TypeError;
+                        };
+                        const es = arrayElemBytes(ctx, fty.?.array.elem);
+                        if (bm.kind != .array_ptr or bm.array_len != fty.?.array.len or
+                            @as(i64, @intCast(bm.elem_size)) != es)
+                        {
+                            std.debug.print("lower TypeError struct_lit array field {s}: source must be [N]T, same length and stride\n", .{flit.name});
+                            return error.TypeError;
+                        }
+                        const n: usize = @intCast(fty.?.array.len);
+                        for (0..n) |ei| {
+                            const eoff = try ctx.fresh();
+                            try ctx.emit(.{ .op = .iconst, .dst = eoff, .aux = @as(i64, @intCast(ei)) * es });
+                            const sa = try ctx.fresh();
+                            // Local word arrays index downward from base; byte buffers upward
+                            // (lowerIndexAddr convention).
+                            try ctx.emit(.{ .op = if (es == 1) .add else .sub, .dst = sa, .src0 = val, .src1 = eoff });
+                            const da = try ctx.fresh();
+                            try ctx.emit(.{ .op = .add, .dst = da, .src0 = addr, .src1 = eoff });
+                            if (es == 1) {
+                                const b = try ctx.fresh();
+                                try ctx.emit(.{ .op = .load8, .dst = b, .src0 = sa });
+                                try ctx.emit(.{ .op = .store8, .src0 = da, .src1 = b });
+                            } else {
+                                try emitWordCopy(ctx, da, sa, es);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                const val = try lowerExpr(ctx, flit.value);
                 const nbytes = fieldSlotSizeOf(ctx, fty.?);
                 if (nbytes > 8) {
                     try emitWordCopy(ctx, addr, val, nbytes);
@@ -5714,10 +5825,44 @@ fn fieldSlotSizeOf(ctx: *Ctx, te: *ast.TypeExpr) i64 {
         },
         .optional, .pointer, .pointer_const => 8,
         .slice_view => 16,
+        .array => |arr| blk: {
+            // JOG-002.20: fixed arrays are inline C storage — the field reserves
+            // len * elem bytes in the struct/object layout (Types.md: `[N]T`
+            // inline; CInterop `T arr[N]` in a struct → `[N]T`). Pad to 8 so
+            // subsequent fields stay slot-aligned and the zero-init loop
+            // (8-byte steps) is safe.
+            const es = arrayElemBytes(ctx, arr.elem);
+            const bytes = @as(i64, @intCast(arr.len)) * es;
+            break :blk (bytes + 7) & ~@as(i64, 7);
+        },
         .tuple => |elems| blk: {
             var t: i64 = 0;
             for (elems) |e| t += fieldSlotSizeOf(ctx, e);
             break :blk if (t == 0) @as(i64, 8) else t;
+        },
+        else => 8,
+    };
+}
+
+/// Element byte size of a fixed-array type (JOG-002.20). Inline C layout:
+/// byte-ish elements pack at 1, `str`/`bytes` headers are 16, everything else
+/// (scalars, pointers) occupies a word. Must agree with the index stride the
+/// `array_ptr` meta produces so field-array reads and writes line up.
+fn arrayElemBytes(ctx: *Ctx, elem: *ast.TypeExpr) i64 {
+    return switch (elem.*) {
+        .name => |n| blk: {
+            const leaf = typeNameLeaf(resolveTypeSubst(ctx, n));
+            if (std.mem.eql(u8, leaf, "byte") or std.mem.eql(u8, leaf, "u8") or std.mem.eql(u8, leaf, "bool")) break :blk 1;
+            // Reserve int-sized slots (u32/f32 …) are 8-byte fields; the array
+            // keeps C layout via the element stride, so use the intro'd size.
+            break :blk if (std.mem.eql(u8, leaf, "str") or std.mem.eql(u8, leaf, "bytes")) @as(i64, 16) else 8;
+        },
+        .optional, .pointer, .pointer_const, .slice_view => 8,
+        .array => |arr| blk: {
+            // Nested fixed arrays: use the same slot math as a field (align 8).
+            const es = arrayElemBytes(ctx, arr.elem);
+            const bytes = @as(i64, @intCast(arr.len)) * es;
+            break :blk (bytes + 7) & ~@as(i64, 7);
         },
         else => 8,
     };

@@ -1,0 +1,96 @@
+import std.testing
+
+// Fixed-array struct/object fields must survive zero-init (Friction 2026-12-14,
+// JOG-002.20). A zero-initialized struct with an array field SIGSEGVs when the
+// backing storage is sized only for the scalar slots; objects have the same
+// gap. Literal init and local fixed arrays must stay correct.
+
+struct T {
+    n: [4]i64
+    x: i64
+}
+
+@test
+fn zeroInit_struct_array_field() with (t: testing.Testing) {
+    var tt: T
+    tt.n[0] = 10
+    tt.n[1] = 20
+    tt.n[2] = 30
+    tt.n[3] = 40
+    tt.x = 7
+    if !(tt.n[2] == 30 && tt.n[3] == 40 && tt.x == 7) {
+        t.fail("zeroInit struct: n or x wrong\n")
+    }
+}
+
+object Dev {
+    p: [4]*i64
+    n: [4]i64
+}
+
+var probe_i64_a: i64 = 100
+var probe_i64_b: i64 = 200
+
+@test
+fn zeroInit_object_array_field() with (t: testing.Testing) {
+    Dev.n[0] = 1
+    Dev.n[1] = 2
+    Dev.n[2] = 3
+    Dev.n[3] = 4
+    Dev.p[0] = &probe_i64_a
+    Dev.p[1] = &probe_i64_b
+    if !(Dev.n[2] == 3 && Dev.n[1] == 2 && *(Dev.p[0]) == 100 && *(Dev.p[1]) == 200) {
+        t.fail("zeroInit object: n or p wrong\n")
+    }
+}
+
+@test
+fn literal_and_local_stay_correct() with (t: testing.Testing) {
+    val lit = T(n: [1, 2, 3, 4], x: 9)
+    if !(lit.n[0] == 1 && lit.n[3] == 4 && lit.x == 9) {
+        t.fail("literal struct: wrong\n")
+    }
+    var a: [4]i64
+    a[0] = 5
+    a[1] = 6
+    a[2] = 7
+    a[3] = 8
+    if !(a[2] == 7 && a[0] == 5) {
+        t.fail("local array: wrong\n")
+    }
+}
+
+@test
+fn literal_from_local_array() with (t: testing.Testing) {
+    // Non-literal array source in a struct literal must copy elements in, not
+    // drop them (JOG-002.20 gap 1: the else branch silently discarded values).
+    var a: [4]i64
+    a[0] = 9
+    a[1] = 8
+    a[2] = 7
+    a[3] = 6
+    val c = T(n: a, x: 5)
+    if !(c.n[0] == 9 && c.n[3] == 6 && c.x == 5) {
+        t.fail("copy from local array: wrong\n")
+    }
+}
+
+struct B {
+    buf: [4]byte
+    tag: i64
+}
+
+@test
+fn byte_array_field() with (t: testing.Testing) {
+    var b: B
+    b.buf[0] = 65
+    b.buf[3] = 66
+    b.tag = 3
+    if !(b.buf[0] == 65 && b.buf[3] == 66 && b.tag == 3) {
+        t.fail("byte array field zeroinit: wrong\n")
+    }
+    val bl = B(buf: [1, 2, 3, 4], tag: 9)
+    if !(bl.buf[0] == 1 && bl.buf[2] == 3 && bl.buf[3] == 4 && bl.tag == 9) {
+        t.fail("byte array field literal: wrong\n")
+    }
+}
