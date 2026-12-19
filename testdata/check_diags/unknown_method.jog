@@ -1,0 +1,9 @@
+// JOG-002.24 negative fixture: calling a method the receiver type does not
+// provide must surface a diagnostic at check time (was silently accepted).
+struct Box { tag: i64 }
+fn Box.payload(): i64 = self.tag
+fn main() {
+    val b = Box(tag: 1)
+    val m = b.nosuchmethod()
+    print("ok\n")
+}

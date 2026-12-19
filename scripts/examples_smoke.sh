@@ -45,6 +45,7 @@ examples=(
   defer_enum.jog
   error_opt.jog
   error_message.jog
+  embed_promo.jog
 )
 
 pass=0

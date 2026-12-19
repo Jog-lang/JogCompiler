@@ -131,7 +131,7 @@ fn *Value.get(key: str): (Value, bool) {
     // separately — ownership stays with the tree until release).
     var copy = Value()
     val dest = &copy
-    val src = slot!!
+    val src = slot
     c.memcpy(dest as *void, src as *const void, size(Value))
     return copy, true
 }
