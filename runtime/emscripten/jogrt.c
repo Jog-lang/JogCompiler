@@ -36,6 +36,28 @@ void jogrt_print(const void *ptr, int64_t len) {
     fflush(stdout);
 }
 
+/* Decimal print of an integer (JOG-002.03). Digits logic mirrors the
+   linux jogrt_u64_to_dec routine. unsigned_flag != 0 → print as unsigned. */
+void jogrt_print_i64(int64_t value, int64_t unsigned_flag) {
+    char buf[24];
+    char *p = buf + sizeof(buf); /* walk backwards */
+    uint64_t mag;
+    int sign = 0;
+    if (unsigned_flag == 0) {
+        if (value < 0) { sign = 1; mag = (uint64_t)0 - (uint64_t)value; }
+        else mag = (uint64_t)value;
+    } else {
+        mag = (uint64_t)value;
+    }
+    if (mag == 0) { *--p = '0'; }
+    while (mag != 0) {
+        *--p = (char)('0' + mag % 10);
+        mag /= 10;
+    }
+    if (sign) *--p = '-';
+    jogrt_print(p, (int64_t)(buf + sizeof(buf) - p));
+}
+
 void jogrt_panic(const void *ptr, int64_t len) {
     if (ptr != NULL && len > 0) {
         fwrite(ptr, 1, (size_t)len, stderr);

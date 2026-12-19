@@ -78,6 +78,68 @@ jogrt_print:
   syscall
   ret
 
+/* void jogrt_print_i64(int64_t value, int64_t unsigned_flag)
+   Decimal print of an integer (JOG-002.03). Digits logic mirrors
+   jogrt_u64_to_dec (linux_x64_coro.s): LSD-first writes then in-place
+   reverse. rsi != 0 → treat rdi as unsigned (no sign emitted). */
+.globl jogrt_print_i64
+.type jogrt_print_i64, @function
+jogrt_print_i64:
+  push rbx
+  push r12
+  sub rsp, 24            /* 21-byte digit buffer (+pad): sign + 20 digits max */
+  mov r12, rsp           /* buf start */
+  mov rax, rdi
+  xor ecx, ecx           /* sign count: 0 or 1 */
+  test rsi, rsi
+  jnz 1f                 /* unsigned → no sign, digits of raw value */
+  test rax, rax
+  jns 1f                 /* signed but non-negative */
+  mov byte ptr [r12], '-'
+  mov ecx, 1
+  neg rax
+1:
+  lea rbx, [r12 + rcx]   /* digit write cursor */
+  test rax, rax
+  jnz 2f
+  mov byte ptr [rbx], '0'
+  inc rbx
+  jmp 3f
+2:
+  xor rdx, rdx
+  mov r9, 10
+  div r9
+  add dl, '0'
+  mov byte ptr [rbx], dl
+  inc rbx
+  test rax, rax
+  jnz 2b
+3:
+  /* reverse [r12+rcx, rbx) */
+  lea rsi, [r12 + rcx]
+  lea rdx, [rbx - 1]
+4:
+  cmp rsi, rdx
+  jae 5f
+  mov al, byte ptr [rsi]
+  mov r8b, byte ptr [rdx]
+  mov byte ptr [rsi], r8b
+  mov byte ptr [rdx], al
+  inc rsi
+  dec rdx
+  jmp 4b
+5:
+  mov rdx, rbx
+  sub rdx, r12           /* total len = cursor - buf start */
+  mov rsi, r12
+  mov edi, 1
+  mov eax, 1
+  syscall
+  add rsp, 24
+  pop r12
+  pop rbx
+  ret
+
 /* bool jogrt_write(int fd, const void *ptr, size_t len) — SysV: edi/rsi/rdx. */
 .globl jogrt_write
 .type jogrt_write, @function
