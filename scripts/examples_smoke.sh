@@ -74,6 +74,9 @@ for src in "${examples[@]}"; do
     fail=$((fail + 1))
     printf 'FAIL %s\n' "$name"
     tail -3 "$log" | sed 's/^/    /'
+    if [ -s "$cap" ]; then
+      head -8 "$cap" | sed 's/^/    /'
+    fi
   fi
 done
 echo "examples_smoke: ${pass} passed, ${fail} failed"
