@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# JOG-002.24 gate: check must diagnose unknown methods and `!!` on
+# non-optional receivers (both were silently accepted), while legit receivers
+# (promotion, optional unwrap, error iface, generics) stay clean.
+# Runnable locally from the repo root: bash scripts/check_diag_smoke.sh
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+JOG="${JOG_SMOKE:-$ROOT/zig-out/bin/jog}"
+fixtures="$ROOT/testdata/check_diags"
+
+fail=0
+
+# name|expected-diagnostic-substring
+negatives=(
+  "unknown_method.jog|unknown method 'nosuchmethod'"
+  "unwrap_nonoptional.jog|requires an optional type"
+)
+
+for entry in "${negatives[@]}"; do
+  src="${entry%%|*}"
+  want="${entry#*|}"
+  set +e
+  out=$("$JOG" check --diag=json "$fixtures/$src" 2>&1)
+  status=$?
+  set -e
+  if (( status == 0 )) || [[ "$out" != *"$want"* ]]; then
+    printf 'FAIL %s: expected diag containing "%s" (exit %d)\n' "$src" "$want" "$status"
+    printf '%s\n' "$out" | sed 's/^/    /'
+    fail=$((fail + 1))
+  else
+    printf 'PASS %s (diagnosed, exit %d)\n' "$src" "$status"
+  fi
+done
+
+# Legit receivers must not be reported: promoted methods, optional unwrap,
+# the error interface, and generic-instance method calls.
+positives=(embed_promo.jog force_unwrap.jog error_message.jog generics.jog list_zero_push.jog)
+for src in "${positives[@]}"; do
+  if ! "$JOG" check "$ROOT/examples/$src" >/dev/null 2>&1; then
+    printf 'FAIL positive %s: check rejected it\n' "$src"
+    fail=$((fail + 1))
+  else
+    printf 'PASS positive %s\n' "$src"
+  fi
+done
+
+echo "check_diag_smoke: ${fail} failure(s)"
+if (( fail > 0 )); then
+  exit 1
+fi

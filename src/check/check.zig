@@ -476,6 +476,67 @@ fn findFieldDecl(structs: *std.StringHashMapUnmanaged(*ast.StructDecl), sd: *ast
     return found;
 }
 
+/// Mirrors ir lowering's promoted-method walk (ir.zig findPromotedMethod):
+/// shallowest embedded field wins; two hits mean ambiguity (null). Only the
+/// decl matters here, so no embed offsets. JOG-002.24.
+fn findPromotedMethodDecl(
+    a: std.mem.Allocator,
+    structs: *std.StringHashMapUnmanaged(*ast.StructDecl),
+    methods: *std.StringHashMapUnmanaged(*ast.MethodDecl),
+    tn: []const u8,
+    method: []const u8,
+) ?*ast.MethodDecl {
+    const sd = structs.get(tn) orelse return null;
+    var found: ?*ast.MethodDecl = null;
+    for (sd.fields) |fld| {
+        if (!fld.is_embedded) continue;
+        const etn = switch (fld.ty.*) {
+            .name => |n| n,
+            .named_app => |na| na.name,
+            else => continue,
+        };
+        const leaf = if (std.mem.lastIndexOfScalar(u8, etn, '.')) |dot| etn[dot + 1 ..] else etn;
+        const key = std.fmt.allocPrint(a, "{s}.{s}", .{ leaf, method }) catch continue;
+        if (methods.get(key)) |md| {
+            if (found != null) return null; // ambiguous
+            found = md;
+            continue;
+        }
+        if (findPromotedMethodDecl(a, structs, methods, leaf, method)) |inner| {
+            if (found != null) return null;
+            found = inner;
+        }
+    }
+    return found;
+}
+
+/// Method lookup fallbacks in the same order lowering uses (ir.zig:7266-7279):
+/// generic template key (`List__i64` → `List.method`), str/bytes alias, then
+/// promotion through embedded fields. Used by the unknown-method diagnostic so
+/// legitimately-resolvable calls are not reported. JOG-002.24.
+fn resolveMethodFallback(
+    a: std.mem.Allocator,
+    structs: *std.StringHashMapUnmanaged(*ast.StructDecl),
+    methods: *std.StringHashMapUnmanaged(*ast.MethodDecl),
+    type_name: []const u8,
+    method: []const u8,
+) ?*ast.MethodDecl {
+    const leaf = if (std.mem.lastIndexOfScalar(u8, type_name, '.')) |dot| type_name[dot + 1 ..] else type_name;
+    // Mangled generic instance `List__i64` — methods register under the bare
+    // template name `List.method`.
+    if (std.mem.indexOf(u8, leaf, "__")) |pos| {
+        const base = leaf[0..pos];
+        const key = std.fmt.allocPrint(a, "{s}.{s}", .{ base, method }) catch return null;
+        if (methods.get(key)) |md| return md;
+        return findPromotedMethodDecl(a, structs, methods, base, method);
+    }
+    if (std.mem.eql(u8, leaf, "str") or std.mem.eql(u8, leaf, "__Slice_byte")) {
+        const key = std.fmt.allocPrint(a, "bytes.{s}", .{method}) catch return null;
+        if (methods.get(key)) |md| return md;
+    }
+    return findPromotedMethodDecl(a, structs, methods, leaf, method);
+}
+
 /// Private fields are only readable/writable as `self.<name>` inside methods.
 /// Struct literals may still initialize them (construction).
 fn checkPrivateFieldAccess(
@@ -950,10 +1011,14 @@ fn checkExpr(
                 }
                 return types.get("bytes").?;
             }
-            // Zero-value struct constructor: `StrBuilder()` when Name is a struct type.
-            if (c.callee.* == .ident and c.args.len == 0 and c.type_args.len == 0) {
+            // Zero-value struct constructor: `StrBuilder()` / `List<T>()` when Name is a struct
+            // type. JOG-002.24: the generic form must type as the bare struct too, or
+            // `var xs = List<T>()` locals become void → `xs.ptr!!` misreads the optional
+            // pointer field as `!!` on i64.
+            if (c.callee.* == .ident and c.args.len == 0) {
                 if (structs.get(c.callee.ident)) |sd| {
                     _ = sd;
+                    for (c.type_args) |ta| _ = try resolveTypeExpr(a, types, ta, diags);
                     if (types.get(c.callee.ident)) |t| return t;
                     const ti = try a.create(TypeInfo);
                     ti.* = .{ .kind = .struct_ty, .name = c.callee.ident };
@@ -1189,6 +1254,12 @@ fn checkExpr(
                         }
                         return result;
                     }
+                    // JOG-002.24: mirror lowering's method fallbacks (template
+                    // key, str→bytes, promoted embeds — ir.zig:7266-7279);
+                    // diagnose only when every lookup misses.
+                    if (resolveMethodFallback(a, structs, methods, type_name, c.callee.field.name) == null) {
+                        try emitDiag(a, diags, e, 1, 1, try std.fmt.allocPrint(a, "unknown method '{s}' on type '{s}'", .{ c.callee.field.name, type_name }));
+                    }
                 }
                 for (c.args) |arg| _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
                 const ti = try a.create(TypeInfo);
@@ -1312,7 +1383,12 @@ fn checkExpr(
             return then_t;
         },
         .index => |ix| {
-            const base = try checkExpr(a, types, fns, structs, methods, scope, ix.base, diags);
+            var base = try checkExpr(a, types, fns, structs, methods, scope, ix.base, diags);
+            // JOG-002.24: indexing an optional base unwraps it (ir does the same),
+            // so `p[0]` on `*T?` types as T's pointee — not the i64 fallback.
+            if (base.kind == .optional) {
+                base = base.pointee orelse base;
+            }
             _ = try checkExpr(a, types, fns, structs, methods, scope, ix.index, diags);
             if (base.kind == .array_ty) {
                 return base.pointee orelse {
@@ -1513,7 +1589,10 @@ fn checkExpr(
             if (t.kind == .optional) {
                 return t.pointee orelse try voidType(a);
             }
-            // Non-optional: accept (no-op unwrap) for pointer-ish values.
+            // JOG-002.24: `!!` is Option sugar (Types.md); a non-optional
+            // receiver is a check error, not a silent no-op — deref a plain
+            // pointer with *p.
+            try emitDiag(a, diags, e, 1, 1, try std.fmt.allocPrint(a, "!! requires an optional type, got '{s}'", .{t.name}));
             return t;
         },
         .go_block => |gb| {

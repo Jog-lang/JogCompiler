@@ -431,6 +431,8 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
     var type_aliases: std.StringHashMapUnmanaged([]const u8) = .{};
 
     try internCallee(a, &callees, &callee_map, .{ .kind = .runtime, .name = "jogrt_print" });
+    // print(int) decimal helper (JOG-002.03): value + unsigned flag.
+    try internCallee(a, &callees, &callee_map, .{ .kind = .runtime, .name = "jogrt_print_i64" });
     try internCallee(a, &callees, &callee_map, .{ .kind = .runtime, .name = "jogrt_panic" });
     try internCallee(a, &callees, &callee_map, .{ .kind = .runtime, .name = "jogrt_alloc" });
     try internCallee(a, &callees, &callee_map, .{ .kind = .runtime, .name = "jogrt_ret_alloc" });
@@ -2473,6 +2475,30 @@ fn isBuiltinScalar(name: []const u8) bool {
     const builtins = [_][]const u8{ "byte", "u8", "bool", "u16", "u32", "u64", "i32", "i64", "f32", "f64", "error", "usize", "str", "bytes", "void", "Dispatcher", "rune" };
     for (builtins) |b| if (std.mem.eql(u8, name, b)) return true;
     return false;
+}
+
+/// Integer scalar type names recognised by `print(int)` (JOG-002.03).
+fn isIntTypeName(name: []const u8) bool {
+    const ints = [_][]const u8{ "byte", "u8", "u16", "u32", "u64", "i32", "i64", "usize", "rune" };
+    for (ints) |t| if (std.mem.eql(u8, name, t)) return true;
+    return false;
+}
+
+/// Unsigned members of the int set — `jogrt_print_i64` gets a 1 flag for these.
+fn isUnsignedIntTypeName(name: []const u8) bool {
+    const uns = [_][]const u8{ "byte", "u8", "u16", "u32", "u64", "usize", "rune" };
+    for (uns) |t| if (std.mem.eql(u8, name, t)) return true;
+    return false;
+}
+
+/// `print(int)` routing (JOG-002.03): unsigned flag for an integer scalar
+/// argument, else null (str/bytes/slice and unknown types keep the old path).
+/// Walks `.neg` so `print(-42)` still routes (inferMetaFromExpr skips unary).
+fn intPrintFlag(ctx: *Ctx, e: *ast.Expr) ?bool {
+    if (e.* == .unary and e.unary.op == .neg) return intPrintFlag(ctx, e.unary.expr);
+    const m = inferMetaFromExpr(ctx, e) orelse return null;
+    if (m.kind != .scalar or m.type_name.len == 0 or !isIntTypeName(m.type_name)) return null;
+    return isUnsignedIntTypeName(m.type_name);
 }
 
 fn lowerBlock(ctx: *Ctx, block: *ast.Block) LowerError!void {
@@ -6014,6 +6040,20 @@ fn lowerCall(ctx: *Ctx, c: ast.Call) LowerError!u32 {
         }
         if (std.mem.eql(u8, name, "print")) {
             if (c.args.len != 1) return error.TooManyArgs;
+            // print(int) (JOG-002.03): integer scalars go through jogrt_print_i64.
+            if (intPrintFlag(ctx, c.args[0])) |unsigned_flag| {
+                const value = try lowerExpr(ctx, c.args[0]);
+                const flag = try ctx.fresh();
+                try ctx.emit(.{ .op = .iconst, .dst = flag, .aux = @intFromBool(unsigned_flag) });
+                const cid = ctx.callee_map.get("jogrt_print_i64").?;
+                var inst = Inst{ .op = .call, .dst = none, .aux = cid, .arity = 2 };
+                inst.args[0] = value;
+                inst.args[1] = flag;
+                try ctx.emit(inst);
+                const d = try ctx.fresh();
+                try ctx.emit(.{ .op = .iconst, .dst = d, .aux = 0 });
+                return d;
+            }
             const ptr, const len = try lowerPrintArgs(ctx, c.args[0]);
             const cid = ctx.callee_map.get("jogrt_print").?;
             var inst = Inst{ .op = .call, .dst = none, .aux = cid, .arity = 2 };

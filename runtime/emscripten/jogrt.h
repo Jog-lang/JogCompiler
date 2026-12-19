@@ -7,6 +7,7 @@ extern "C" {
 #endif
 
 void jogrt_print(const void *ptr, int64_t len);
+void jogrt_print_i64(int64_t value, int64_t unsigned_flag);
 void jogrt_panic(const void *ptr, int64_t len);
 void *jogrt_alloc(int64_t nbytes);
 int64_t jogrt_argc(void);

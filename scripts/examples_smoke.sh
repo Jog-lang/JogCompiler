@@ -45,6 +45,8 @@ examples=(
   defer_enum.jog
   error_opt.jog
   error_message.jog
+  embed_promo.jog
+  print_int.jog
 )
 
 pass=0
@@ -53,13 +55,28 @@ for src in "${examples[@]}"; do
   name="${src%.jog}"
   bin="$OUT/$name"
   log="$OUT/$name.log"
-  if "$JOG" build "examples/$src" -o "$bin" >"$log" 2>&1 && timeout -k 5 30 "$bin" >>"$log" 2>&1; then
-    pass=$((pass + 1))
-    printf 'PASS %s\n' "$name"
+  cap="$OUT/$name.cap"
+  if "$JOG" build "examples/$src" -o "$bin" >"$log" 2>&1 && timeout -k 5 30 "$bin" >"$cap" 2>&1; then
+    if [ -f "examples/$name.out" ]; then
+      if diff -u "examples/$name.out" "$cap" >"$log.diff" 2>&1; then
+        pass=$((pass + 1))
+        printf 'PASS %s\n' "$name"
+      else
+        fail=$((fail + 1))
+        printf 'DIFF %s\n' "$name"
+        head -8 "$log.diff" | sed 's/^/    /'
+      fi
+    else
+      pass=$((pass + 1))
+      printf 'PASS %s\n' "$name"
+    fi
   else
     fail=$((fail + 1))
     printf 'FAIL %s\n' "$name"
     tail -3 "$log" | sed 's/^/    /'
+    if [ -s "$cap" ]; then
+      head -8 "$cap" | sed 's/^/    /'
+    fi
   fi
 done
 echo "examples_smoke: ${pass} passed, ${fail} failed"

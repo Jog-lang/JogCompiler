@@ -1,0 +1,13 @@
+// JOG-002.03: print(int) — integer arguments print as decimal digits
+// (was a silent no-op). Matches examples_smoke.sh diff against print_int.out.
+fn main() {
+    print(42)
+    print("\n")
+    print(-7)
+    print("\n")
+    var n: u32 = 9
+    print(n)
+    print("\n")
+    print(3 + 4)
+    print("\n")
+}

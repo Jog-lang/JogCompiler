@@ -1,0 +1,9 @@
+// JOG-002.24 negative fixture: `!!` on a non-optional is Option sugar
+// (Types.md) and must be a check error, not a silent no-op — deref a plain
+// pointer with *p.
+fn main() {
+    var x: i64 = 7
+    val p = &x
+    val q = p!!
+    print("ok\n")
+}

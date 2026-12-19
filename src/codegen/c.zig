@@ -474,6 +474,10 @@ fn emitCall(writer: anytype, prog: *const ir.Program, inst: ir.Inst, _: bool) !v
         // (ptr, len)
         try writer.print("    {s}((const void*)(intptr_t)s[{d}], s[{d}]);\n", .{ callee.name, inst.args[0], inst.args[1] });
         if (inst.dst != ir.none) try writer.print("    s[{d}] = 0;\n", .{inst.dst});
+    } else if (callee.kind == .runtime and std.mem.eql(u8, callee.name, "jogrt_print_i64")) {
+        // (value, unsigned flag) — avoids the generic case which would assign a void ret.
+        try writer.print("    jogrt_print_i64(s[{d}], s[{d}]);\n", .{ inst.args[0], inst.args[1] });
+        if (inst.dst != ir.none) try writer.print("    s[{d}] = 0;\n", .{inst.dst});
     } else if (callee.kind == .runtime and std.mem.eql(u8, callee.name, "jogrt_alloc")) {
         try writer.print("    void *p = jogrt_alloc(s[{d}]);\n", .{inst.args[0]});
         if (inst.dst != ir.none) {

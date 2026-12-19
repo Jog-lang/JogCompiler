@@ -71,7 +71,7 @@ actual fn environ(): list.List<str> {
         var i: usize = 0
         for {
             // envp is *(*const char?)? — walk as an array of optional C string pointers.
-            val entry_slot = ((envp!! as *u8) + (i * 8)) as **const c.char?
+            val entry_slot = ((envp!! as *u8) + (i * 8)) as *(*const c.char?)
             val entry = entry_slot[0]
             if entry == null {
                 break
