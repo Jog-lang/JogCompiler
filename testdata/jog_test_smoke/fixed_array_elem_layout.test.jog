@@ -1,0 +1,102 @@
+import std.testing
+
+// JOG-002.27 / JOG-002.28: fixed-array element sizing must follow the
+// ELEMENT KIND, not the stripped leaf name (Friction 2026-12-17).
+//   - [N]*byte elements are machine words (stride 8, 8-byte load/store),
+//     not stride-1 bytes — resolveRetName was peeling the pointer.
+//   - [N]WideStruct elements are layout-sized (stride 24), not 8.
+// The write/readback pairs below detect overlap: under a wrong stride the
+// later writes land on earlier elements' slots.
+
+struct Wide {
+    a: i64
+    b: i64
+    c: i64
+}
+
+struct PtrBox {
+    ptrs: [4]*byte
+    tag: i64
+}
+
+struct WideBox {
+    ws: [2]Wide
+    tag: i64
+}
+
+@test
+fn ptrArrayLocal() with (t: testing.Testing) {
+    var a: byte = 65
+    var b: byte = 66
+    var p: [4]*byte
+    p[0] = &a
+    p[1] = &b
+    if !(p[0] == &a && p[1] == &b) {
+        t.fail("ptr array local: wrong readback\n")
+    }
+}
+
+@test
+fn ptrArrayField() with (t: testing.Testing) {
+    var box: PtrBox
+    var a: byte = 65
+    var b: byte = 66
+    box.ptrs[0] = &a
+    box.ptrs[1] = &b
+    box.tag = 7
+    if !(box.ptrs[0] == &a && box.ptrs[1] == &b) {
+        t.fail("ptr array field: wrong readback\n")
+    }
+    if box.tag != 7 {
+        t.fail("ptr array field: tag clobbered\n")
+    }
+}
+
+@test
+fn wideArrayLocal() with (t: testing.Testing) {
+    var w: [3]Wide
+    w[0].a = 1
+    w[1].b = 2
+    w[2].c = 3
+    if !(w[0].a == 1 && w[1].b == 2 && w[2].c == 3) {
+        t.fail("wide array local: wrong readback\n")
+    }
+}
+
+@test
+fn wideArrayField() with (t: testing.Testing) {
+    var box: WideBox
+    box.ws[0].a = 1
+    box.ws[1].c = 3
+    box.tag = 7
+    if !(box.ws[0].a == 1 && box.ws[1].c == 3) {
+        t.fail("wide array field: wrong readback\n")
+    }
+    if box.tag != 7 {
+        t.fail("wide array field: tag clobbered\n")
+    }
+}
+
+// [N]byte stays stride 1.
+@test
+fn byteArrayStrideGuard() with (t: testing.Testing) {
+    var bs: [4]byte
+    bs[0] = 1
+    bs[1] = 2
+    if !(bs[0] == 1 && bs[1] == 2) {
+        t.fail("byte array guard: wrong\n")
+    }
+}
+
+// [N]*i64 deref roundtrip stays correct.
+@test
+fn ptrI64DerefGuard() with (t: testing.Testing) {
+    var x: i64 = 42
+    var y: i64 = 43
+    var q: [2]*i64
+    q[0] = &x
+    q[1] = &y
+    if !(*q[0] == 42 && *q[1] == 43) {
+        t.fail("ptr i64 deref guard: wrong\n")
+    }
+}
