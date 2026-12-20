@@ -2782,6 +2782,7 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                 const cur = blk: {
                     if (as.index) |ix| {
                         const addr = try lowerIndexAddr(ctx, ix.base, ix.index);
+                        try maybeBoundsCheck(ctx, ix.base, ix.index); // JOG-002.36: guard the READ (mirror 2798/2855)
                         const d = try ctx.fresh();
                         if (indexLoadStoreWidth(ctx, ix.base) == 1) {
                             try ctx.emit(.{ .op = .load8, .dst = d, .src0 = addr });
