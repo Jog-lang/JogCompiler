@@ -180,6 +180,21 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
         };
         try methods.put(a, "error.message", stub);
     }
+    // JOG-002.31: `Ordering` is the core comparison enum (core/scalar.jog:
+    // `enum Ordering: i8 { Less = -1, Equal = 0, Greater = 1 }`). Transitional
+    // builtin until the prelude loads (JOG-95); keep in sync with src/ir/ir.zig.
+    // A unit-declared `enum Ordering` overwrites this in the decl scan below.
+    {
+        const variants = try a.alloc(ast.EnumVariant, 3);
+        variants[0] = .{ .name = "Less", .value = -1 };
+        variants[1] = .{ .name = "Equal", .value = 0 };
+        variants[2] = .{ .name = "Greater", .value = 1 };
+        const stub = try a.create(ast.EnumDecl);
+        stub.* = .{ .name = "Ordering", .variants = variants };
+        const ti = try a.create(TypeInfo);
+        ti.* = .{ .kind = .enum_ty, .name = "Ordering", .bits = 64, .unsigned = false, .enum_decl = stub };
+        try types.put(a, "Ordering", ti);
+    }
     try defineBuiltin(a, &types, "usize", .{ .kind = .usize_ty, .name = "usize", .bits = 64, .unsigned = true });
     try defineBuiltin(a, &types, "isize", .{ .kind = .i64_ty, .name = "isize", .bits = 64, .unsigned = false });
     try defineBuiltin(a, &types, "str", .{ .kind = .string_ty, .name = "str" });

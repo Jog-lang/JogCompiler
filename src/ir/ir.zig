@@ -416,6 +416,18 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
         ms[0] = .{ .pointer_recv = false, .name = "message", .params = &.{}, .contexts = &.{}, .ret = str_te };
         try ifaces.put(a, "error", .{ .methods = ms });
     }
+    // JOG-002.31: `Ordering` is the core comparison enum (core/scalar.jog:
+    // `enum Ordering: i8 { Less = -1, Equal = 0, Greater = 1 }`). Transitional
+    // builtin until the prelude loads (JOG-95); keep in sync with
+    // src/check/check.zig. A unit-declared `enum Ordering` overwrites this in
+    // the decl scan below.
+    {
+        const ordering_variants = try a.alloc(EnumVariantVal, 3);
+        ordering_variants[0] = .{ .name = "Less", .value = -1 };
+        ordering_variants[1] = .{ .name = "Equal", .value = 0 };
+        ordering_variants[2] = .{ .name = "Greater", .value = 1 };
+        try enums.put(a, "Ordering", .{ .variants = ordering_variants, .has_payload = false, .max_fields = 0 });
+    }
     var fn_infos: std.StringHashMapUnmanaged(FnInfo) = .{};
     var vtables: std.ArrayListUnmanaged(VTable) = .{};
     var vtable_map: std.StringHashMapUnmanaged(u32) = .{};

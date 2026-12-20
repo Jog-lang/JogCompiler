@@ -47,6 +47,8 @@ examples=(
   error_message.jog
   embed_promo.jog
   print_int.jog
+  cmp_ordering.jog
+  ordering_local.jog
 )
 
 pass=0

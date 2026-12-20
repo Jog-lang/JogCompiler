@@ -1,0 +1,16 @@
+// JOG-002.31: std.cmp's Ordering is a core enum seeded as a transitional
+// builtin until the prelude loads (JOG-95). A fn may return Ordering and the
+// tag values compare.
+import std.cmp
+
+fn verdict(): Ordering {
+    return Ordering.Less
+}
+
+fn main() {
+    if (verdict() == Ordering.Less) {
+        print("cmp ordering ok\n")
+    } else {
+        panic("cmp ordering result wrong\n")
+    }
+}
