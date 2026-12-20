@@ -72,3 +72,18 @@ fn literalIndexAndForIn() with (t: testing.Testing) {
     }
     t.expect(s == 18)
 }
+
+// `.ptr` meta must carry array_len so a.ptr[i] / a.ptr + i stay upward
+// (7th site: the `.ptr` field propagation used to drop array_len, making
+// a.ptr[i] index below the heap base again).
+@test
+fn ptrFieldOnHeapArray() with (t: testing.Testing) {
+    var a: [4]i64
+    a[0] = 1
+    a[1] = 2
+    a[2] = 3
+    a[3] = 4
+    t.expect(a.ptr[2] == 3)
+    val mid = a.ptr + 1
+    t.expect(mid[0] == 2)
+}

@@ -3162,12 +3162,14 @@ fn inferMetaFromExpr(ctx: *Ctx, e: *ast.Expr) ?SlotMeta {
             return null;
         },
         .field => |f| {
-            // Pack/array_ptr: `.ptr` keeps array_ptr meta (downward `+` scale); `.len` is scalar.
+            // Pack/array_ptr: `.ptr` keeps array_ptr meta and MUST preserve
+            // array_len — heap fixed arrays are indexed upward only when
+            // array_len survives the propagation (JOG-002.37).
             if (f.base.* == .ident) {
                 if (ctx.meta.get(f.base.ident)) |bm| {
                     if (bm.kind == .array_ptr) {
                         if (std.mem.eql(u8, f.name, "ptr"))
-                            return .{ .kind = .array_ptr, .type_name = bm.type_name, .elem_size = bm.elem_size, .len_slot = bm.len_slot };
+                            return .{ .kind = .array_ptr, .type_name = bm.type_name, .elem_size = bm.elem_size, .array_len = bm.array_len, .len_slot = bm.len_slot };
                         if (std.mem.eql(u8, f.name, "len"))
                             return .{ .kind = .scalar, .type_name = "usize" };
                     }
