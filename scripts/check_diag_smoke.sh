@@ -15,6 +15,10 @@ fail=0
 negatives=(
   "unknown_method.jog|unknown method 'nosuchmethod'"
   "unwrap_nonoptional.jog|requires an optional type"
+  "print_float.jog|print expects str, bytes, or an integer scalar, got 'f64'"
+  "print_struct.jog|print expects str, bytes, or an integer scalar, got 'S'"
+  "print_i8.jog|print expects str, bytes, or an integer scalar, got 'i8'"
+  "interp_runtime.jog|runtime interpolation is not supported yet"
 )
 
 for entry in "${negatives[@]}"; do
@@ -35,7 +39,7 @@ done
 
 # Legit receivers must not be reported: promoted methods, optional unwrap,
 # the error interface, and generic-instance method calls.
-positives=(embed_promo.jog force_unwrap.jog error_message.jog generics.jog list_zero_push.jog)
+positives=(embed_promo.jog force_unwrap.jog error_message.jog generics.jog list_zero_push.jog interp_literal.jog)
 for src in "${positives[@]}"; do
   if ! "$JOG" check "$ROOT/examples/$src" >/dev/null 2>&1; then
     printf 'FAIL positive %s: check rejected it\n' "$src"

@@ -1,0 +1,6 @@
+// JOG-002.29 negative fixture: print(float) must surface a diagnostic at
+// check time (was a silent no-op: lowerPrintArgs passed ptr with len 0).
+fn main() {
+    print(3.5)
+    print("ok\n")
+}

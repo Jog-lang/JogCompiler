@@ -1,0 +1,7 @@
+// JOG-002.30 negative fixture: interpolation with a non-literal expression
+// must surface a diagnostic at check time (was: lowered to a '?' placeholder).
+fn main() {
+    var n: i64 = 3
+    print("n=${n}")
+    print("\n")
+}

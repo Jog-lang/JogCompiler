@@ -1,0 +1,7 @@
+// JOG-002.29 negative fixture: print(struct value) must surface a diagnostic
+// at check time (was a silent no-op).
+struct S { x: i64 }
+fn main() {
+    print(S(x: 1))
+    print("ok\n")
+}

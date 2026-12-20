@@ -3339,6 +3339,13 @@ fn inferMetaFromExpr(ctx: *Ctx, e: *ast.Expr) ?SlotMeta {
             // Nominal `str` so method calls (`s.starts_with`) resolve.
             return .{ .kind = .struct_ptr, .type_name = "str" };
         },
+        .interp => {
+            // Literal-only interp lowers to a real str slice header (JOG-002.30).
+            const elem = ctx.a.create(ast.TypeExpr) catch return null;
+            elem.* = .{ .name = "byte" };
+            _ = ensureSliceStruct(ctx.a, ctx.structs, elem) catch return null;
+            return .{ .kind = .struct_ptr, .type_name = "str" };
+        },
         .force_unwrap => |inner| {
             // `p!!` on `*T?` → `*T` meta so `p!![i]` / `p!! + i` scale by size(T).
             if (inferMetaFromExpr(ctx, inner)) |m| {
@@ -4653,15 +4660,8 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             return ptr;
         },
         .interp => |ip| {
-            // Lower to concatenated string in a fresh buffer via runtime print-style join:
-            // For surface: build one string in the string table by evaluating int parts to decimal
-            // at compile time when possible; otherwise allocate and... keep simple: only support
-            // text + int/ident by formatting into a single compile-time string when all static,
-            // else panic with unsupported. Practical path: concatenate text parts and stringify
-            // ints at runtime into a fixed buffer via jogrt_alloc + manual digits — too heavy.
-            // Minimal: flatten text-only; for expr parts emit decimal via a small helper pattern
-            // stored as string "0" placeholders — actually use print to a buffer.
-            // Ship: join text parts; for each expr, if int literal append digits; else append "?".
+            // Literal-only flattening (JOG-002.30): text + int/string literal
+            // parts; non-literal parts are a check error.
             var buf: std.ArrayListUnmanaged(u8) = .{};
             for (ip.parts) |p| {
                 switch (p) {
@@ -4674,20 +4674,13 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                         } else if (ex.* == .string) {
                             try buf.appendSlice(ctx.a, ex.string);
                         } else {
-                            // Runtime: evaluate to i64 and append decimal digits into heap buffer.
-                            // Fallback marker — still evaluate for side effects.
-                            _ = try lowerExpr(ctx, ex);
-                            try buf.appendSlice(ctx.a, "?");
+                            // non-literal parts are a check error (JOG-002.30); check runs before lowering
+                            unreachable;
                         }
                     },
                 }
             }
-            const s = try buf.toOwnedSlice(ctx.a);
-            const idx: i64 = @intCast(ctx.strings.items.len);
-            try ctx.strings.append(ctx.a, s);
-            const d = try ctx.fresh();
-            try ctx.emit(.{ .op = .saddr, .dst = d, .aux = idx });
-            return d;
+            return try lowerStringSlice(ctx, buf.items);
         },
         .try_cast => |c| {
             // as? T — for now same as cast but null on failure is not checked; return value.
@@ -7473,6 +7466,7 @@ fn isStrLikeName(name: []const u8) bool {
 
 fn isStrLikeExpr(ctx: *Ctx, e: *ast.Expr) bool {
     if (e.* == .string) return true;
+    if (e.* == .interp) return true;
     if (inferMetaFromExpr(ctx, e)) |m| {
         if (m.kind == .struct_ptr and isStrLikeName(m.type_name)) return true;
     }

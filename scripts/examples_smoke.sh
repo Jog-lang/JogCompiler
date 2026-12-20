@@ -47,6 +47,7 @@ examples=(
   error_message.jog
   embed_promo.jog
   print_int.jog
+  interp_literal.jog
 )
 
 pass=0
