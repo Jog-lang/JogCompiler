@@ -1,0 +1,58 @@
+import std.arena
+import std.mem
+import std.testing
+
+// JOG-002.13: a concrete arena handed to a mem.Allocator context must be
+// dispatched as the pointer VALUE, never a pointer-to-the-slot (`**Arena`).
+// The type side already unwraps `&x`; the value side must match.
+
+fn alloc_via_ctx(n: usize): (bytes, error?) with (a: mem.Allocator) {
+    return a.alloc(n, 4)
+}
+
+@test
+fn addrOfValue() with (t: testing.Testing) {
+    var arena = arena.init(128)
+    with (&arena) {
+        val (b, err) = alloc_via_ctx(4)
+        t.expect(err == null)
+        t.expect(b.len == 4)
+    }
+    arena.release()
+}
+
+@test
+fn pointerValue() with (t: testing.Testing) {
+    var arena = arena.init(128)
+    var ap: *Arena = &arena
+    with (ap) {
+        val (b, err) = alloc_via_ctx(4)
+        t.expect(err == null)
+        t.expect(b.len == 4)
+    }
+    arena.release()
+}
+
+@test
+fn addrOfPointerValue() with (t: testing.Testing) {
+    var arena = arena.init(128)
+    var ap: *Arena = &arena
+    with (&ap) {
+        val (b, err) = alloc_via_ctx(4)
+        t.expect(err == null)
+        t.expect(b.len == 4)
+    }
+    arena.release()
+}
+
+// The explicit-with call-site form goes through a second lowering branch
+// (lowerFnCall) — same &-unwrap rule must apply there.
+@test
+fn addrOfPointerValueExplicit() with (t: testing.Testing) {
+    var arena = arena.init(128)
+    var ap: *Arena = &arena
+    val (b, err) = alloc_via_ctx(4) with (&ap)
+    t.expect(err == null)
+    t.expect(b.len == 4)
+    arena.release()
+}

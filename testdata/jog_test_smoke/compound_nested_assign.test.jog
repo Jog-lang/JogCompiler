@@ -74,7 +74,18 @@ fn oob_compound_touch() {
     a[5].x += 1
 }
 
+fn oob_compound_index_touch() {
+    // JOG-002.36: the compound index READ must bounds-check before loading.
+    var a: [3]i64
+    a[9] += 1
+}
+
 @test
 fn compoundFieldOobPanics() with (t: testing.Testing) {
     t.expectPanic(() -> { oob_compound_touch() })
+}
+
+@test
+fn compoundIndexOobPanics() with (t: testing.Testing) {
+    t.expectPanic(() -> { oob_compound_index_touch() })
 }
