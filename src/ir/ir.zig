@@ -3062,7 +3062,7 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
             const mark = ctx.ambient.items.len;
             var n_disp_enter: u32 = 0;
             for (ws.values) |v| {
-                const slot = try lowerExpr(ctx, v);
+                const slot = try lowerCtxValue(ctx, v);
                 const tn = inferTypeNameFromExpr(ctx, v) orelse "";
                 try ctx.ambient.append(ctx.a, .{ .slot = slot, .type_name = tn });
                 // Gate 3: Dispatcher with → park/resume onto that pool (Kotlin withContext shape).
@@ -6989,7 +6989,7 @@ fn lowerFnCall(ctx: *Ctx, fi: FnInfo, args: []*ast.Expr, with_args: []*ast.Expr,
         if (with_args.len == fi.contexts.len) {
             for (fi.contexts, 0..) |cx, i| {
                 const want = typeExprName(cx.ty);
-                const raw = try lowerExpr(ctx, with_args[i]);
+                const raw = try lowerCtxValue(ctx, with_args[i]);
                 const concrete = inferTypeNameFromExpr(ctx, with_args[i]) orelse "";
                 arg_slots[arity] = try maybeCoerceCtx(ctx, raw, concrete, want);
                 arity += 1;
@@ -7078,6 +7078,14 @@ fn concreteTypeForIfaceCoerce(ctx: *Ctx, e: *ast.Expr) []const u8 {
         return inferTypeNameFromExpr(ctx, e.unary.expr) orelse "";
     }
     return inferTypeNameFromExpr(ctx, e) orelse "";
+}
+
+/// Context/arg value for iface coercion. `&x` contributes the VALUE of `x`
+/// (its data word), never the address of `x`'s slot (`**T`): matches the
+/// type-side unwrap in concreteTypeForIfaceCoerce (JOG-002.13).
+fn lowerCtxValue(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
+    if (e.* == .unary and e.unary.op == .addr) return lowerExpr(ctx, e.unary.expr);
+    return lowerExpr(ctx, e);
 }
 
 /// Coerce a call/assign argument to an iface parameter/local when needed.
