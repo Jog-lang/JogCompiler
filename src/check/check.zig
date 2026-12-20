@@ -1024,6 +1024,11 @@ fn checkExpr(
         },
         .call => |c| {
             if (c.callee.* == .ident and std.mem.eql(u8, c.callee.ident, "print")) {
+                // JOG-002.39: builtin print takes exactly one argument — check
+                // rejects the multi-arg form that lowering would TooManyArgs.
+                if (c.args.len != 1) {
+                    try emitDiag(a, diags, e, 1, 1, "print takes exactly one argument");
+                }
                 for (c.args) |arg| {
                     const ti = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
                     // JOG-002.29: reject what lowerPrintArgs cannot print (was a

@@ -3162,12 +3162,14 @@ fn inferMetaFromExpr(ctx: *Ctx, e: *ast.Expr) ?SlotMeta {
             return null;
         },
         .field => |f| {
-            // Pack/array_ptr: `.ptr` keeps array_ptr meta (downward `+` scale); `.len` is scalar.
+            // Pack/array_ptr: `.ptr` keeps array_ptr meta and MUST preserve
+            // array_len — heap fixed arrays are indexed upward only when
+            // array_len survives the propagation (JOG-002.37).
             if (f.base.* == .ident) {
                 if (ctx.meta.get(f.base.ident)) |bm| {
                     if (bm.kind == .array_ptr) {
                         if (std.mem.eql(u8, f.name, "ptr"))
-                            return .{ .kind = .array_ptr, .type_name = bm.type_name, .elem_size = bm.elem_size, .len_slot = bm.len_slot };
+                            return .{ .kind = .array_ptr, .type_name = bm.type_name, .elem_size = bm.elem_size, .array_len = bm.array_len, .len_slot = bm.len_slot };
                         if (std.mem.eql(u8, f.name, "len"))
                             return .{ .kind = .scalar, .type_name = "usize" };
                     }
@@ -3664,7 +3666,8 @@ fn lowerIndexAddr(ctx: *Ctx, base_expr: *ast.Expr, index_expr: *ast.Expr) LowerE
             return addr;
         }
     }
-    // Stack i64 arrays: base - i*8. Packed bytes / raw ptr / slice `.ptr`: base + i*stride.
+    // Stack pack buffers: base - i*8. Heap fixed arrays (array_len > 0) and
+    // raw ptr / slice `.ptr`: base + i*stride (JOG-002.37).
     const idx = try lowerExpr(ctx, index_expr);
     const stride = indexStride(ctx, base_expr);
     // `xs[i]` on a `{ptr,len}` slice header must index through `.ptr`, not the header.
@@ -3679,7 +3682,9 @@ fn lowerIndexAddr(ctx: *Ctx, base_expr: *ast.Expr, index_expr: *ast.Expr) LowerE
         } else {
             data_base = try lowerExpr(ctx, base_expr);
             if (m.kind == .raw_ptr) upward = true;
-            if (m.kind == .array_ptr and m.elem_size == 1) upward = true;
+            // Fixed arrays are heap buffers (JOG-002.27/28) indexed upward; the
+            // downward lea_slot convention now only survives for stack packs.
+            if (m.kind == .array_ptr and m.array_len > 0) upward = true;
         }
     } else {
         data_base = try lowerExpr(ctx, base_expr);
@@ -3707,7 +3712,12 @@ fn lowerSliceAccess(ctx: *Ctx, sl: ast.SliceAccess) LowerError!u32 {
 
     const base_meta = inferMetaFromExpr(ctx, sl.base);
     const is_byte = std.mem.eql(u8, elem, "byte") or std.mem.eql(u8, elem, "u8") or std.mem.eql(u8, elem, "bool");
-    const stride: i64 = if (is_byte) 1 else 8;
+    // Element stride: byte storage is 1; word/struct elements follow the
+    // array elem_size when known (JOG-002.37 direction fix rides along).
+    const stride: i64 = if (base_meta) |bm| blk: {
+        if (bm.kind == .array_ptr and bm.elem_size > 0) break :blk @intCast(bm.elem_size);
+        break :blk if (is_byte) @as(i64, 1) else 8;
+    } else if (is_byte) @as(i64, 1) else 8;
 
     // Data pointer and full length of the sliced value.
     var data_base: u32 = undefined;
@@ -3725,7 +3735,9 @@ fn lowerSliceAccess(ctx: *Ctx, sl: ast.SliceAccess) LowerError!u32 {
             } else {
                 return error.TypeError;
             }
-            upward = bm.elem_size == 1 or is_byte;
+            // Heap fixed arrays (array_len > 0) and byte storage are upward; only
+            // stack pack buffers stay downward (JOG-002.37).
+            upward = bm.array_len > 0 or bm.elem_size == 1 or is_byte;
         } else {
             // Existing slice / `{ptr,len}` header — load fields.
             const hdr = try lowerExpr(ctx, sl.base);
@@ -3989,13 +4001,23 @@ fn lowerForIn(ctx: *Ctx, fs: ast.ForInStmt) LowerError!void {
     try ctx.emit(.{ .op = .lt, .dst = cmp, .src0 = iv, .src1 = lim });
     const jz_i = ctx.insts.items.len;
     try ctx.emit(.{ .op = .jz, .src0 = cmp, .aux = 0 });
-    // elem = load(base - iv*stride) — stack arrays / pack buffers grow downward from lea
+    // Heap fixed arrays / literals (alen > 0) grow upward at elem stride; stack
+    // pack buffers (runtime len) grow downward from lea_slot (JOG-002.37).
+    const upward_elem = alen > 0 and runtime_len == null;
+    const stride: u32 = if (indexBaseMeta(ctx, fs.iter)) |bm| blk: {
+        if (bm.kind == .array_ptr and bm.elem_size > 0) break :blk bm.elem_size;
+        break :blk 8;
+    } else 8;
     const scale = try ctx.fresh();
-    try ctx.emit(.{ .op = .iconst, .dst = scale, .aux = 8 });
+    try ctx.emit(.{ .op = .iconst, .dst = scale, .aux = stride });
     const off = try ctx.fresh();
     try ctx.emit(.{ .op = .mul, .dst = off, .src0 = iv, .src1 = scale });
     const addr = try ctx.fresh();
-    try ctx.emit(.{ .op = .sub, .dst = addr, .src0 = base, .src1 = off });
+    if (upward_elem) {
+        try ctx.emit(.{ .op = .add, .dst = addr, .src0 = base, .src1 = off });
+    } else {
+        try ctx.emit(.{ .op = .sub, .dst = addr, .src0 = base, .src1 = off });
+    }
     const elem = try ctx.fresh();
     if (indexLoadStoreWidth(ctx, fs.iter) == 1) {
         try ctx.emit(.{ .op = .load8, .dst = elem, .src0 = addr });
@@ -4432,7 +4454,8 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             const r = try lowerExpr(ctx, b.right);
             const d = try ctx.fresh();
             // Typed pointer ± int: scale by pointee size (`p + i` → p + i*size(T)).
-            // Pack/array_ptr buffers grow downward from lea_slot — `p + i` subtracts.
+            // Stack pack buffers (array_len 0) grow downward from lea_slot — `p + i`
+            // subtracts; heap fixed arrays (array_len > 0) add (JOG-002.37).
             if ((b.op == .add or b.op == .sub) and !isFloatish(ctx, b.left)) {
                 if (inferMetaFromExpr(ctx, b.left)) |lm| {
                     if (lm.kind == .raw_ptr or lm.kind == .opt_ptr or lm.kind == .array_ptr) {
@@ -4445,7 +4468,7 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                             const scale = try ctx.fresh();
                             try ctx.emit(.{ .op = .iconst, .dst = scale, .aux = @max(es, 1) });
                             try ctx.emit(.{ .op = .mul, .dst = scaled, .src0 = r, .src1 = scale });
-                            const downward = lm.kind == .array_ptr;
+                            const downward = lm.kind == .array_ptr and lm.array_len == 0;
                             const op_arith: Op = if (downward)
                                 (if (b.op == .add) .sub else .add)
                             else
@@ -4648,17 +4671,16 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             return error.TypeError;
         },
         .array_lit => |al| {
-            // Allocate N slots + lea to first; store elems.
+            // Heap-upward like typed fixed-array locals (JOG-002.37): the old
+            // stack lea_slot + downward layout no longer matches array_ptr meta.
             if (al.elems.len == 0) return error.TypeError;
-            const first = try ctx.fresh();
-            try ctx.emit(.{ .op = .iconst, .dst = first, .aux = 0 });
-            var i: usize = 1;
-            while (i < al.elems.len) : (i += 1) {
-                const s = try ctx.fresh();
-                try ctx.emit(.{ .op = .iconst, .dst = s, .aux = 0 });
-            }
+            const nbytes = try ctx.fresh();
+            try ctx.emit(.{ .op = .iconst, .dst = nbytes, .aux = @intCast(al.elems.len * 8) });
+            const acid = ctx.callee_map.get("jogrt_alloc").?;
             const ptr = try ctx.fresh();
-            try ctx.emit(.{ .op = .lea_slot, .dst = ptr, .src0 = first });
+            var alo = Inst{ .op = .call, .dst = ptr, .aux = acid, .arity = 1 };
+            alo.args[0] = nbytes;
+            try ctx.emit(alo);
             const elem_struct_one_word = blk: {
                 if (inferTypeNameFromExpr(ctx, al.elems[0])) |tn| {
                     const leaf = typeNameLeaf(tn);
@@ -4675,7 +4697,7 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                 const off = try ctx.fresh();
                 try ctx.emit(.{ .op = .mul, .dst = off, .src0 = idx, .src1 = scale });
                 const addr = try ctx.fresh();
-                try ctx.emit(.{ .op = .sub, .dst = addr, .src0 = ptr, .src1 = off });
+                try ctx.emit(.{ .op = .add, .dst = addr, .src0 = ptr, .src1 = off });
                 if (elem_struct_one_word) {
                     try emitWordCopy(ctx, addr, val, 8);
                 } else {
@@ -5191,9 +5213,9 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                             const eoff = try ctx.fresh();
                             try ctx.emit(.{ .op = .iconst, .dst = eoff, .aux = @as(i64, @intCast(ei)) * es });
                             const sa = try ctx.fresh();
-                            // Local word arrays index downward from base; byte buffers upward
-                            // (lowerIndexAddr convention).
-                            try ctx.emit(.{ .op = if (es == 1) .add else .sub, .dst = sa, .src0 = val, .src1 = eoff });
+                            // Heap fixed-array sources index upward from base; only
+                            // stack packs would subtract (JOG-002.37).
+                            try ctx.emit(.{ .op = if (bm.array_len > 0) .add else .sub, .dst = sa, .src0 = val, .src1 = eoff });
                             const da = try ctx.fresh();
                             try ctx.emit(.{ .op = .add, .dst = da, .src0 = addr, .src1 = eoff });
                             if (es == 1) {

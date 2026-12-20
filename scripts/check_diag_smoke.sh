@@ -18,6 +18,7 @@ negatives=(
   "print_float.jog|print expects str, bytes, or an integer scalar, got 'f64'"
   "print_struct.jog|print expects str, bytes, or an integer scalar, got 'S'"
   "print_i8.jog|print expects str, bytes, or an integer scalar, got 'i8'"
+  "print_multiarg.jog|print takes exactly one argument"
   "interp_runtime.jog|runtime interpolation is not supported yet"
 )
 

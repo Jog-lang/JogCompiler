@@ -1,0 +1,89 @@
+import std.testing
+
+// JOG-002.37: fixed-array locals are heap buffers (JOG-002.27/28), but four
+// lowering sites still indexed them with the old stack-era downward convention
+// (base - i*stride). In @test, the harness allocates the Testing iface fat pair
+// at the bump-heap base first; a word-array local lands right after it, so
+// a[1], a[2], ... wrote downward INTO the pair. arrays() reads were downward
+// too (self-consistent, returns 11), but the next t.expect dispatch read the
+// corrupted pair -> SIGSEGV inside the test function. gdb (#0 typesWork+706).
+// This file pins the crash: word-array indexing/loops/slices must be UPWARD.
+
+fn arrays(): i64 {
+    var a: [4]i64
+    a[0] = 1
+    a[1] = 2
+    a[2] = 3
+    a[3] = 4
+    var zeros: [8]u8
+    zeros[0] = 1
+    var total: i64 = 0
+    for i in 0 as usize..4 {
+        total += a[i]
+    }
+    return total + (zeros[0] as i64)
+}
+
+fn trivial(): i64 = 3
+
+// arrays() (index stores + loop) first, then any SECOND statement: crashes
+// pre-fix because the call corrupts the live Testing iface pair.
+@test
+fn arrayThenTrivial() with (t: testing.Testing) {
+    t.expect(arrays() == 11)
+    t.expect(trivial() == 3)
+}
+
+// for-in over a word-element heap array must use the same upward convention.
+@test
+fn forInWordArray() with (t: testing.Testing) {
+    var a: [4]i64
+    a[0] = 1
+    a[1] = 2
+    a[2] = 3
+    a[3] = 4
+    var s: i64 = 0
+    for x in a {
+        s += x
+    }
+    t.expect(s == 10)
+}
+
+// Slicing a word-element heap array: the copy/ptr must come from ABOVE the base.
+@test
+fn sliceReadFromWordArray() with (t: testing.Testing) {
+    var a: [4]i64
+    a[0] = 1
+    a[1] = 2
+    a[2] = 3
+    a[3] = 4
+    val s = a[1..3]
+    t.expect(s[0] == 2)
+}
+
+// Array literals move to heap-upward storage alongside typed locals.
+@test
+fn literalIndexAndForIn() with (t: testing.Testing) {
+    var lit = [5, 6, 7]
+    t.expect(lit[1] == 6)
+    var s: i64 = 0
+    for x in lit {
+        s += x
+    }
+    t.expect(s == 18)
+}
+
+// `.ptr` meta must carry array_len so a.ptr[i] / a.ptr + i stay upward
+// (7th site: the `.ptr` field propagation used to drop array_len, making
+// a.ptr[i] index below the heap base again).
+@test
+fn ptrFieldOnHeapArray() with (t: testing.Testing) {
+    var a: [4]i64
+    a[0] = 1
+    a[1] = 2
+    a[2] = 3
+    a[3] = 4
+    t.expect(a.ptr[2] == 3)
+    val mid = a.ptr + 1
+    t.expect(mid[0] == 2)
+}
