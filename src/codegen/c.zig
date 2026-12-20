@@ -156,6 +156,7 @@ pub fn emit(allocator: std.mem.Allocator, program: *const ir.Program, writer: an
     try writer.writeAll("static const char jog_narrow_msg[] = \"panic: narrow cast overflow\\n\";\n\n");
     try writer.writeAll("static const char jog_overflow_msg[] = \"panic: integer overflow\\n\";\n\n");
     try writer.writeAll("static const char jog_div_msg[] = \"panic: division by zero\\n\";\n\n");
+    try writer.writeAll("static const char jog_shift_msg[] = \"panic: shift overflow\\n\";\n\n");
 
     for (program.funcs) |f| {
         const is_main = std.mem.eql(u8, f.name, "main");
@@ -353,6 +354,23 @@ fn emitInst(writer: anytype, prog: *const ir.Program, fname: []const u8, ninst: 
             if (!is_unsigned and bits == 0) {
                 // signed word min / -1 is the only trap beyond div-by-zero
                 try writer.print("    if (s[{d}] == -1 && s[{d}] == (int64_t)0x8000000000000000ULL) jogrt_panic(jog_overflow_msg, 24);\n", .{ inst.src0, inst.src1 });
+            }
+        },
+        .chk_shift => {
+            // aux = bits | (shl ? 0x800 : 0); src0 = SHIFT-COUNT slot,
+            // src1 = VALUE slot (reversed vs chk_overflow). count >= w all
+            // shifts; `<<` also panics on nonzero shifted-out high bits.
+            const bits: u8 = @intCast(inst.aux & 0xff);
+            const is_shl = (inst.aux & 0x800) != 0;
+            const w: u32 = if (bits == 0) 64 else bits;
+            try writer.print("  if ((uint64_t)s[{d}] >= {d}ULL) jogrt_panic(jog_shift_msg, 22);\n", .{ inst.src0, w });
+            if (is_shl) {
+                if (bits != 0) {
+                    const mask: u64 = (@as(u64, 1) << @as(u6, @intCast(bits))) - 1;
+                    try writer.print("  if ((uint64_t)s[{d}] != 0 && (((uint64_t)s[{d}] & {d}ULL) >> ({d} - (uint64_t)s[{d}])) != 0) jogrt_panic(jog_shift_msg, 22);\n", .{ inst.src0, inst.src1, mask, w, inst.src0 });
+                } else {
+                    try writer.print("  if ((uint64_t)s[{d}] != 0 && ((uint64_t)s[{d}] >> ({d} - (uint64_t)s[{d}])) != 0) jogrt_panic(jog_shift_msg, 22);\n", .{ inst.src0, inst.src1, w, inst.src0 });
+                }
             }
         },
         .gload => {

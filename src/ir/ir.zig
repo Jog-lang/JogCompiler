@@ -57,6 +57,12 @@ pub const Op = enum {
     /// (unsigned ? 0x100 : 0); src0 = DIVISOR slot, src1 = DIVIDEND slot,
     /// dst = the div/rem result slot (ok-label disambiguation, as chk_overflow).
     chk_div,
+    /// Panic before integer `<<`/`>>` on shift count >= value width (all
+    /// widths, signed or unsigned) and, for `<<` only, on dropped high bits;
+    /// aux = bits | (shl ? 0x800 : 0). src0 = SHIFT-COUNT slot, src1 = VALUE
+    /// slot — the REVERSE of chk_overflow (and of the shl/shr op itself, whose
+    /// src0 is the value); dst = the shift result slot.
+    chk_shift,
     bit_not,
     load,
     store,
@@ -4300,6 +4306,7 @@ fn isFloatish(ctx: *Ctx, e: *ast.Expr) bool {
 const overflow_sub: i64 = 0x200;
 const overflow_neg: i64 = 0x400;
 const overflow_mul: i64 = 0x800;
+const shift_shl: i64 = 0x800;
 
 /// Address arithmetic (`p + i`, `&x + n`) must not get the integer width check:
 /// byte-pointer adds (es == 1, raw_ptr) fall through the scaled-pointer path as
@@ -4332,6 +4339,16 @@ fn emitChkDiv(ctx: *Ctx, d: u32, divisor_slot: u32, dividend_slot: u32, unsigned
     const bits = scalarBits(resolveTypeSubst(ctx, inferTypeNameFromExpr(ctx, e) orelse "i64"));
     var chk = Inst{ .op = .chk_div, .src0 = divisor_slot, .src1 = dividend_slot, .dst = d };
     chk.aux = (if (unsigned) @as(i64, 0x100) else 0) | bits;
+    try ctx.emit(chk);
+}
+
+/// Emit the shift pre-check: count >= value width panics for `<<` and `>>`;
+/// `<<` additionally panics when the shifted-out high bits are nonzero.
+/// src0 = shift-count slot, src1 = value slot (reversed vs chk_overflow).
+fn emitChkShift(ctx: *Ctx, d: u32, count_slot: u32, value_slot: u32, is_shl: bool, e: *ast.Expr) LowerError!void {
+    const bits = scalarBits(resolveTypeSubst(ctx, inferTypeNameFromExpr(ctx, e) orelse "i64"));
+    var chk = Inst{ .op = .chk_shift, .src0 = count_slot, .src1 = value_slot, .dst = d };
+    chk.aux = (if (is_shl) shift_shl else 0) | bits;
     try ctx.emit(chk);
 }
 
@@ -4591,8 +4608,14 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                 .bit_and => try ctx.emit(.{ .op = .bit_and, .dst = d, .src0 = l, .src1 = r }),
                 .bit_or => try ctx.emit(.{ .op = .bit_or, .dst = d, .src0 = l, .src1 = r }),
                 .bit_xor => try ctx.emit(.{ .op = .bit_xor, .dst = d, .src0 = l, .src1 = r }),
-                .shl => try ctx.emit(.{ .op = .shl, .dst = d, .src0 = l, .src1 = r }),
-                .shr => try ctx.emit(.{ .op = .shr, .dst = d, .src0 = l, .src1 = r }),
+                .shl => {
+                    try emitChkShift(ctx, d, r, l, true, b.left);
+                    try ctx.emit(.{ .op = .shl, .dst = d, .src0 = l, .src1 = r });
+                },
+                .shr => {
+                    try emitChkShift(ctx, d, r, l, false, b.left);
+                    try ctx.emit(.{ .op = .shr, .dst = d, .src0 = l, .src1 = r });
+                },
                 .and_op, .or_op, .coalesce => unreachable,
             }
             return d;

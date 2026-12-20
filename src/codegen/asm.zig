@@ -150,6 +150,9 @@ pub fn emit(allocator: std.mem.Allocator, program: *const ir.Program, writer: an
     try writer.writeAll("jog_div_msg:\n");
     try writer.writeAll("  .ascii \"panic: division by zero\\n\"\n");
     try writer.writeAll("jog_div_msg_len = . - jog_div_msg\n");
+    try writer.writeAll("jog_shift_msg:\n");
+    try writer.writeAll("  .ascii \"panic: shift overflow\\n\"\n");
+    try writer.writeAll("jog_shift_msg_len = . - jog_shift_msg\n");
     for (program.strings, 0..) |s, i| {
         try writer.print("jog_str_{d}:\n", .{i});
         try writer.writeAll("  .byte ");
@@ -401,6 +404,38 @@ fn emitInst(writer: anytype, prog: *const ir.Program, fname: []const u8, ninst: 
                 try writer.writeAll("  call jogrt_panic\n");
                 try writer.writeAll("  ud2\n");
             }
+            try writer.print(".Lchk_ok_{s}_{d}:\n", .{ mangle(fname), inst.dst });
+        },
+        .chk_shift => {
+            // aux = bits | (shl ? 0x800 : 0); src0 = SHIFT-COUNT slot,
+            // src1 = VALUE slot (reversed vs chk_overflow). Panic when
+            // count >= w (all shifts); `<<` also panics when the shifted-out
+            // high bits are nonzero (R11: the value's top `count` bits survive
+            // a `shr` by (w - count) — shr, never shl).
+            const bits: u8 = @intCast(inst.aux & 0xff);
+            const is_shl = (inst.aux & 0x800) != 0;
+            const w: u32 = if (bits == 0) 64 else bits;
+            const mask: u64 = if (bits == 0) 0 else (@as(u64, 1) << @as(u6, @intCast(bits))) - 1;
+            try writer.print("  mov rcx, qword ptr [rbp - {d}]\n", .{slot(inst.src0)});
+            try writer.print("  cmp rcx, {d}\n", .{w});
+            try writer.print("  jae .Lchk_shift_{s}_{d}\n", .{ mangle(fname), inst.dst });
+            if (is_shl) {
+                try writer.writeAll("  test rcx, rcx\n");
+                try writer.print("  jz .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+                if (bits != 0) try writer.print("  and rax, {d}\n", .{mask});
+                try writer.print("  mov rcx, {d}\n", .{w});
+                try writer.print("  sub rcx, qword ptr [rbp - {d}]\n", .{slot(inst.src0)});
+                try writer.writeAll("  shr rax, cl\n");
+                try writer.writeAll("  test rax, rax\n");
+                try writer.print("  jnz .Lchk_shift_{s}_{d}\n", .{ mangle(fname), inst.dst });
+            }
+            try writer.print("  jmp .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+            try writer.print(".Lchk_shift_{s}_{d}:\n", .{ mangle(fname), inst.dst });
+            try writer.writeAll("  lea rdi, [rip + jog_shift_msg]\n");
+            try writer.writeAll("  mov esi, 22\n");
+            try writer.writeAll("  call jogrt_panic\n");
+            try writer.writeAll("  ud2\n");
             try writer.print(".Lchk_ok_{s}_{d}:\n", .{ mangle(fname), inst.dst });
         },
         .gload => {
