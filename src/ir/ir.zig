@@ -3347,6 +3347,15 @@ fn inferMetaFromExpr(ctx: *Ctx, e: *ast.Expr) ?SlotMeta {
                 }
                 var base_tn = inferTypeNameFromExpr(ctx, c.callee.field.base) orelse "";
                 if (std.mem.eql(u8, base_tn, "__Slice_byte")) base_tn = "str";
+                // Wrapping specials (R13): body-null stubs exist only in the
+                // checker's methods map, so the map lookup below misses — emit
+                // scalar meta of the receiver type so `val y = x.wrappingAdd(1)`
+                // types (and prints) as i64/u64.
+                if ((std.mem.eql(u8, base_tn, "u64") or std.mem.eql(u8, base_tn, "i64")) and
+                    (std.mem.eql(u8, c.callee.field.name, "wrappingAdd") or std.mem.eql(u8, c.callee.field.name, "wrappingMul")))
+                {
+                    return .{ .kind = .scalar, .type_name = base_tn };
+                }
                 const key = std.fmt.allocPrint(ctx.a, "{s}.{s}", .{ base_tn, c.callee.field.name }) catch return .{ .kind = .raw_ptr };
                 if (ctx.methods.get(key)) |mi| {
                     if (metaFromCallRet(ctx, mi.ret_meta, mi.ret_name)) |m| return m;
