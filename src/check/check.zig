@@ -75,6 +75,15 @@ fn isImportBind(name: []const u8) bool {
     return false;
 }
 
+/// Integer scalar type names `print` accepts (JOG-002.29). Mirrors
+/// src/ir/ir.zig isIntTypeName (JOG-002.03) exactly — the gate must never
+/// accept what lowerPrintArgs cannot print. Keep in sync.
+fn isPrintableIntName(name: []const u8) bool {
+    const ints = [_][]const u8{ "byte", "u8", "u16", "u32", "u64", "i32", "i64", "usize", "rune" };
+    for (ints) |t| if (std.mem.eql(u8, name, t)) return true;
+    return false;
+}
+
 fn emitDiag(
     a: std.mem.Allocator,
     diags: *std.ArrayListUnmanaged(Diagnostic),
@@ -1000,7 +1009,15 @@ fn checkExpr(
         },
         .call => |c| {
             if (c.callee.* == .ident and std.mem.eql(u8, c.callee.ident, "print")) {
-                for (c.args) |arg| _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
+                for (c.args) |arg| {
+                    const ti = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
+                    // JOG-002.29: reject what lowerPrintArgs cannot print (was a
+                    // silent no-op: ptr + len 0). Accepts str/bytes and the int
+                    // scalar set isPrintableIntName (mirrors ir's intPrintFlag).
+                    if (ti.kind != .string_ty and ti.kind != .bytes_ty and !isPrintableIntName(ti.name)) {
+                        try emitDiag(a, diags, e, 1, 1, try std.fmt.allocPrint(a, "print expects str, bytes, or an integer scalar, got '{s}'", .{ti.name}));
+                    }
+                }
                 for (c.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
                 return try voidType(a);
             }
@@ -1557,7 +1574,16 @@ fn checkExpr(
         .interp => |ip| {
             for (ip.parts) |p| switch (p) {
                 .text => {},
-                .expr => |ex| _ = try checkExpr(a, types, fns, structs, methods, scope, ex, diags),
+                .expr => |ex| {
+                    _ = try checkExpr(a, types, fns, structs, methods, scope, ex, diags);
+                    // JOG-002.30: only int/string literal parts can lower. A
+                    // runtime expr (ident, arith, call…) was a silent '?' in the
+                    // joined string; diagnose it instead. Runtime interpolation
+                    // per Syntax.md is deferred to JOG-002.34.
+                    if (ex.* != .int and ex.* != .string) {
+                        try emitDiag(a, diags, e, 1, 1, "runtime interpolation is not supported yet (JOG-002.30); use std.strbuilder");
+                    }
+                },
             };
             return types.get("str").?;
         },

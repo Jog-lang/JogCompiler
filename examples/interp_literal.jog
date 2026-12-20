@@ -1,0 +1,9 @@
+// JOG-002.30: literal-only interpolation is a real str value — the joined
+// result reaches print (was: bare .saddr + len 0 -> empty output). Matches
+// examples_smoke.sh diff against interp_literal.out.
+fn main() {
+    print("v${3}w\n")
+    var s: str = "a${1}b${2}c"
+    print(s)
+    print("\n")
+}
