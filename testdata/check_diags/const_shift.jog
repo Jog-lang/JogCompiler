@@ -1,0 +1,7 @@
+// JOG-002.38 negative fixture: constant `1 << 64` shifts past the u64 bit
+// width and must be diagnosed at check time. Today the constant is accepted
+// (broken baseline).
+fn main() {
+    val x = 1 << 64
+    print(x)
+}

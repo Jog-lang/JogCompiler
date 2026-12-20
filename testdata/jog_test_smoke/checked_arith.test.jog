@@ -1,0 +1,80 @@
+import std.testing
+
+// JOG-002.38: integer + - * / % and << >> must panic on overflow, division by
+// zero, and shifts past the bit width (Types.md:213). This file pins the
+// broken current behavior: overflow silently wraps and `divZero*`/`divMinByNegOne`
+// trap with a raw SIGFPE instead of a catchable panic, so these tests FAIL (or
+// crash the runner) until the checked-op lowering lands. Each expectPanic body
+// keeps its result live with print() so the checked op is not eliminated.
+// min/max literals are spelled out with explicit `as` casts so the tests do not
+// depend on Task 6's const evaluator.
+
+@test
+fn overflowAddI64() with (t: testing.Testing) {
+    t.expectPanic(() -> { var x: i64 = 9223372036854775807; val y = x + 1; print(y) })
+}
+
+@test
+fn overflowAddU64() with (t: testing.Testing) {
+    t.expectPanic(() -> { var x = 18446744073709551615 as u64; val y = x + 1; print(y) })
+}
+
+// minI64 - 1: min is `0 - max - 1`, spelled out as a runtime var.
+@test
+fn overflowSubI64() with (t: testing.Testing) {
+    t.expectPanic(() -> { var x: i64 = 0 as i64 - 9223372036854775807 - 1; val y = x - 1; print(y) })
+}
+
+@test
+fn overflowMulI64() with (t: testing.Testing) {
+    t.expectPanic(() -> { var x: i64 = 9223372036854775807; val y = x * 2; print(y) })
+}
+
+@test
+fn overflowMulU64() with (t: testing.Testing) {
+    t.expectPanic(() -> { var x = 18446744073709551615 as u64; val y = x * 2; print(y) })
+}
+
+@test
+fn overflowNegI64() with (t: testing.Testing) {
+    t.expectPanic(() -> { var x: i64 = 0 as i64 - 9223372036854775807 - 1; val y = -x; print(y) })
+}
+
+@test
+fn overflowAddU8() with (t: testing.Testing) {
+    t.expectPanic(() -> { var a: u8 = 200; var b: u8 = 100; val y = a + b; print(y) })
+}
+
+@test
+fn divZeroI64() with (t: testing.Testing) {
+    t.expectPanic(() -> { var x: i64 = 1; val y = x / 0; print(y) })
+}
+
+@test
+fn divMinByNegOne() with (t: testing.Testing) {
+    t.expectPanic(() -> { var x: i64 = 0 as i64 - 9223372036854775807 - 1; val y = x / (-1); print(y) })
+}
+
+@test
+fn divZeroU64() with (t: testing.Testing) {
+    t.expectPanic(() -> { var x = 1 as u64; val y = x / 0 as u64; print(y) })
+}
+
+@test
+fn shiftTooFar() with (t: testing.Testing) {
+    t.expectPanic(() -> { var n: i64 = 64; val y = 1 as u64 << n; print(y) })
+}
+
+@test
+fn shiftDropsBits() with (t: testing.Testing) {
+    t.expectPanic(() -> { var n: i64 = 63; val y = 3 as u64 << n; print(y) })
+}
+
+// Negative control: 0 - a with a = 0 is not an overflow and must NOT panic.
+// Not wrapped in expectPanic — an erroneous panic aborts the whole run.
+@test
+fn negU8WrapsGranted() with (t: testing.Testing) {
+    var a: u8
+    val y = 0 - a
+    print(y)
+}
