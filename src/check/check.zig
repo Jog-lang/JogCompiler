@@ -214,6 +214,35 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
     // Opaque pool handle (i64-sized); with (Dispatcher) migrates stackful coros (gate 3).
     try defineBuiltin(a, &types, "Dispatcher", .{ .kind = .i64_ty, .name = "Dispatcher", .bits = 64, .unsigned = false });
 
+    // JOG-002.38: wrapping escape hatches on word-width scalars. Body-null
+    // specials (scalar.jog is never loaded; see R13): ir.zig intercepts
+    // lowerMethodOrIfaceCall on these names and emits the UNCHECKED .add/.mul.
+    // Types.md:219 — wrapping operations must be explicitly requested.
+    {
+        const wrapping = [_]struct { ty: []const u8, name: []const u8 }{
+            .{ .ty = "u64", .name = "wrappingAdd" }, .{ .ty = "u64", .name = "wrappingMul" },
+            .{ .ty = "i64", .name = "wrappingAdd" }, .{ .ty = "i64", .name = "wrappingMul" },
+        };
+        for (wrapping) |w| {
+            const te = try a.create(ast.TypeExpr);
+            te.* = .{ .name = w.ty };
+            const params = try a.alloc(ast.Param, 1);
+            params[0] = .{ .name = "o", .ty = te };
+            const stub = try a.create(ast.MethodDecl);
+            stub.* = .{
+                .pointer_recv = false,
+                .type_name = w.ty,
+                .name = w.name,
+                .params = params,
+                .contexts = &.{},
+                .ret = te,
+                .body = null,
+            };
+            const key = try std.fmt.allocPrint(a, "{s}.{s}", .{ w.ty, w.name });
+            try methods.put(a, key, stub);
+        }
+    }
+
     // Pass 1: register types, fn names, and import binds. Do not resolve expect/extern
     // signatures yet — flattened merge puts the root file before imported type aliases
     // (`c.char` in an expect fn would fail if resolved here).
@@ -1317,6 +1346,10 @@ fn checkExpr(
                 const type_name = blk: {
                     if (base_t.kind == .struct_ty) break :blk base_t.name;
                     if (base_t.kind == .iface_struct) break :blk base_t.name;
+                    // Scalar receivers (wrappingAdd/wrappingMul etc. on i64/u64)
+                    // resolve by name; other builtins just fall through to the
+                    // unknown-method diag instead of the old silent *byte mistype.
+                    if (base_t.kind == .u64_ty or base_t.kind == .i64_ty) break :blk base_t.name;
                     if (base_t.kind == .pointer) {
                         if (base_t.pointee) |po| {
                             if (po.kind == .struct_ty or po.kind == .iface_struct) break :blk po.name;

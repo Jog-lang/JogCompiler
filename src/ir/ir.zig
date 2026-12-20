@@ -7451,6 +7451,19 @@ fn lowerMethodOrIfaceCall(
     // `__Slice_byte` is the layout name for `str`/`bytes`; methods attach to `str`.
     const recv = if (std.mem.eql(u8, concrete, "__Slice_byte")) "str" else concrete;
     const recv_leaf = typeNameLeaf(recv);
+    // JOG-002.38 wrapping specials (R13): scalar.jog is never loaded and `@`
+    // cannot parse in expression position, so these are Zig-side specials. The
+    // checker mints body-null stubs; here we emit the unchecked op directly —
+    // a body-null method has no callee symbol for the callee_map path below.
+    const wrapping = std.mem.eql(u8, recv_leaf, "u64") or std.mem.eql(u8, recv_leaf, "i64");
+    if (wrapping and (std.mem.eql(u8, method, "wrappingAdd") or std.mem.eql(u8, method, "wrappingMul"))) {
+        if (args.len != 1) return error.TooManyArgs;
+        const arg_slot = try lowerExpr(ctx, args[0]);
+        const dst = try ctx.fresh();
+        const op: Op = if (std.mem.eql(u8, method, "wrappingMul")) .mul else .add;
+        try ctx.emit(.{ .op = op, .dst = dst, .src0 = base_slot, .src1 = arg_slot });
+        return dst;
+    }
     const resolved: PromotedMethod = blk: {
         const key = try std.fmt.allocPrint(ctx.a, "{s}.{s}", .{ recv_leaf, method });
         if (ctx.methods.get(key)) |mi| break :blk .{ .mi = mi, .embed_off = 0 };
