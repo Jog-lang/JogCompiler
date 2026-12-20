@@ -1,0 +1,7 @@
+// JOG-002.39 negative fixture: print takes exactly one argument. The
+// multi-arg form was accepted at check time and only died in lowering
+// (error.TooManyArgs); it must be diagnosed in check.
+fn main() {
+    print(1, 2)
+    print("ok\n")
+}
