@@ -60,6 +60,19 @@ fn divZeroU64() with (t: testing.Testing) {
     t.expectPanic(() -> { var x = 1 as u64; val y = x / 0 as u64; print(y) })
 }
 
+// rem goes through the same idiv; `% 0` and `min % -1` would trap without
+// the pre-check (min % -1 is mathematically 0, but idiv computes the
+// quotient, so the overflow panic is the consistent, catchable outcome).
+@test
+fn remZeroI64() with (t: testing.Testing) {
+    t.expectPanic(() -> { var x: i64 = 7; val y = x % 0; print(y) })
+}
+
+@test
+fn remMinByNegOne() with (t: testing.Testing) {
+    t.expectPanic(() -> { var x: i64 = 0 as i64 - 9223372036854775807 - 1; val y = x % (-1); print(y) })
+}
+
 @test
 fn shiftTooFar() with (t: testing.Testing) {
     t.expectPanic(() -> { var n: i64 = 64; val y = 1 as u64 << n; print(y) })

@@ -52,6 +52,11 @@ pub const Op = enum {
     /// (sub ? 0x200 : 0) | (neg ? 0x400 : 0); src0 = op result slot,
     /// src1 = first operand slot, args[0] = second operand slot (none for neg).
     chk_overflow,
+    /// Panic before integer div/rem on div-by-zero (all widths, signed or
+    /// unsigned) and on signed word min / -1; aux = bits |
+    /// (unsigned ? 0x100 : 0); src0 = DIVISOR slot, src1 = DIVIDEND slot,
+    /// dst = the div/rem result slot (ok-label disambiguation, as chk_overflow).
+    chk_div,
     bit_not,
     load,
     store,
@@ -4320,6 +4325,16 @@ fn emitChkOverflow(ctx: *Ctx, d: u32, a_slot: u32, b_slot: u32, kind: i64, unsig
     try ctx.emit(chk);
 }
 
+/// Emit the div/rem pre-check (div-by-zero at every width; signed word also
+/// catches min / -1, the idiv trap). No pointer guard: pointers never divide.
+/// Emitted BEFORE the divider op so the hardware trap cannot fire first.
+fn emitChkDiv(ctx: *Ctx, d: u32, divisor_slot: u32, dividend_slot: u32, unsigned: bool, e: *ast.Expr) LowerError!void {
+    const bits = scalarBits(resolveTypeSubst(ctx, inferTypeNameFromExpr(ctx, e) orelse "i64"));
+    var chk = Inst{ .op = .chk_div, .src0 = divisor_slot, .src1 = dividend_slot, .dst = d };
+    chk.aux = (if (unsigned) @as(i64, 0x100) else 0) | bits;
+    try ctx.emit(chk);
+}
+
 fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
     switch (e.*) {
         .ident => |name| {
@@ -4529,8 +4544,14 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                     if (!use_float and !isPtrArithExpr(ctx, b.left) and !isPtrArithExpr(ctx, b.right))
                         try emitChkOverflow(ctx, d, l, r, overflow_mul, use_unsigned, b.left);
                 },
-                .div => try ctx.emit(.{ .op = if (use_float) .fdiv else if (use_unsigned) .udiv else .div, .dst = d, .src0 = l, .src1 = r }),
-                .rem => try ctx.emit(.{ .op = if (use_unsigned) .urem else .rem, .dst = d, .src0 = l, .src1 = r }),
+                .div => {
+                    if (!use_float) try emitChkDiv(ctx, d, r, l, use_unsigned, b.left);
+                    try ctx.emit(.{ .op = if (use_float) .fdiv else if (use_unsigned) .udiv else .div, .dst = d, .src0 = l, .src1 = r });
+                },
+                .rem => {
+                    if (!use_float) try emitChkDiv(ctx, d, r, l, use_unsigned, b.left);
+                    try ctx.emit(.{ .op = if (use_unsigned) .urem else .rem, .dst = d, .src0 = l, .src1 = r });
+                },
                 .eq, .neq => {
                     // Payload enums: deep-compare tag + fields (not pointer identity).
                     if (try lowerEnumEquality(ctx, b.left, b.right, l, r, b.op == .neq)) |eqd| {

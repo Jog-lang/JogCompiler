@@ -147,6 +147,9 @@ pub fn emit(allocator: std.mem.Allocator, program: *const ir.Program, writer: an
     try writer.writeAll("jog_overflow_msg:\n");
     try writer.writeAll("  .ascii \"panic: integer overflow\\n\"\n");
     try writer.writeAll("jog_overflow_msg_len = . - jog_overflow_msg\n");
+    try writer.writeAll("jog_div_msg:\n");
+    try writer.writeAll("  .ascii \"panic: division by zero\\n\"\n");
+    try writer.writeAll("jog_div_msg_len = . - jog_div_msg\n");
     for (program.strings, 0..) |s, i| {
         try writer.print("jog_str_{d}:\n", .{i});
         try writer.writeAll("  .byte ");
@@ -366,6 +369,39 @@ fn emitInst(writer: anytype, prog: *const ir.Program, fname: []const u8, ninst: 
                 try writer.writeAll("  ud2\n");
                 try writer.print(".Lchk_ok_{s}_{d}:\n", .{ mangle(fname), inst.dst });
             }
+        },
+        .chk_div => {
+            // aux = bits | (unsigned ? 0x100 : 0); src0 = DIVISOR slot,
+            // src1 = DIVIDEND slot (NOT the chk_overflow result/first-operand
+            // convention). Emitted BEFORE the divider op.
+            const bits: u8 = @intCast(inst.aux & 0xff);
+            const is_unsigned = (inst.aux & 0x100) != 0;
+            try writer.print("  mov rcx, qword ptr [rbp - {d}]\n", .{slot(inst.src0)});
+            try writer.writeAll("  test rcx, rcx\n");
+            try writer.print("  jz .Lchk_div0_{s}_{d}\n", .{ mangle(fname), inst.dst });
+            if (!is_unsigned and bits == 0) {
+                // signed word min / -1 is the only idiv trap beyond div-by-zero
+                try writer.writeAll("  cmp rcx, -1\n");
+                try writer.print("  jne .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+                try writer.writeAll("  mov rcx, 0x8000000000000000\n");
+                try writer.writeAll("  cmp rax, rcx\n");
+                try writer.print("  je .Lchk_overflow_{s}_{d}\n", .{ mangle(fname), inst.dst });
+            }
+            try writer.print("  jmp .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+            try writer.print(".Lchk_div0_{s}_{d}:\n", .{ mangle(fname), inst.dst });
+            try writer.writeAll("  lea rdi, [rip + jog_div_msg]\n");
+            try writer.writeAll("  mov esi, 24\n");
+            try writer.writeAll("  call jogrt_panic\n");
+            try writer.writeAll("  ud2\n");
+            if (!is_unsigned and bits == 0) {
+                try writer.print(".Lchk_overflow_{s}_{d}:\n", .{ mangle(fname), inst.dst });
+                try writer.writeAll("  lea rdi, [rip + jog_overflow_msg]\n");
+                try writer.writeAll("  mov esi, 24\n");
+                try writer.writeAll("  call jogrt_panic\n");
+                try writer.writeAll("  ud2\n");
+            }
+            try writer.print(".Lchk_ok_{s}_{d}:\n", .{ mangle(fname), inst.dst });
         },
         .gload => {
             const gi: usize = @intCast(inst.aux);

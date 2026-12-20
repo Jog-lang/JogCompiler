@@ -155,6 +155,7 @@ pub fn emit(allocator: std.mem.Allocator, program: *const ir.Program, writer: an
 
     try writer.writeAll("static const char jog_narrow_msg[] = \"panic: narrow cast overflow\\n\";\n\n");
     try writer.writeAll("static const char jog_overflow_msg[] = \"panic: integer overflow\\n\";\n\n");
+    try writer.writeAll("static const char jog_div_msg[] = \"panic: division by zero\\n\";\n\n");
 
     for (program.funcs) |f| {
         const is_main = std.mem.eql(u8, f.name, "main");
@@ -340,6 +341,18 @@ fn emitInst(writer: anytype, prog: *const ir.Program, fname: []const u8, ninst: 
                 try writer.writeAll("  {\n");
                 try writer.print("    if (((int64_t)((uint64_t)s[{d}] << {d})) >> {d} != s[{d}]) jogrt_panic(jog_overflow_msg, 24);\n", .{ inst.src0, shift, shift, inst.src0 });
                 try writer.writeAll("  }\n");
+            }
+        },
+        .chk_div => {
+            // aux = bits | (unsigned ? 0x100 : 0); src0 = DIVISOR slot,
+            // src1 = DIVIDEND slot (NOT the chk_overflow result/first-operand
+            // convention). Emitted BEFORE the divider op.
+            const bits: u8 = @intCast(inst.aux & 0xff);
+            const is_unsigned = (inst.aux & 0x100) != 0;
+            try writer.print("    if (s[{d}] == 0) jogrt_panic(jog_div_msg, 24);\n", .{inst.src0});
+            if (!is_unsigned and bits == 0) {
+                // signed word min / -1 is the only trap beyond div-by-zero
+                try writer.print("    if (s[{d}] == -1 && s[{d}] == (int64_t)0x8000000000000000ULL) jogrt_panic(jog_overflow_msg, 24);\n", .{ inst.src0, inst.src1 });
             }
         },
         .gload => {
