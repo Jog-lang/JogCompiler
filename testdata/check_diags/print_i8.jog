@@ -1,0 +1,8 @@
+// JOG-002.29 negative fixture: print(i8) is rejected — the printable int
+// set mirrors ir.zig isIntTypeName exactly (JOG-002.03/.29); i8 is not in it
+// for now. Extending coverage is a follow-up, not a silent no-op.
+fn main() {
+    var b: i8 = 1
+    print(b)
+    print("ok\n")
+}

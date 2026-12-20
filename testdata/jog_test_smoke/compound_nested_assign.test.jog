@@ -1,0 +1,80 @@
+import std.testing
+
+// JOG-002.33: compound assignment on a nested index/field target must read
+// the current value from ELEMENT storage, not from a fresh ret_alloc temp
+// header copy. `a[1].x += 5` was lowering the read through lowerExpr(arr[i])
+// (a copy) while the store side (JOG-002.28) already addressed element
+// storage, so the stored value was garbage. The overlap guards detect a
+// wrong base/slot.
+
+struct CW {
+    x: i64
+    y: i64
+}
+
+struct CB {
+    b: byte
+    pad: i64
+}
+
+@test
+fn compoundFieldLocal() with (t: testing.Testing) {
+    // jogrt_alloc is a non-zeroing bump — write every slot before reading, so
+    // the overlap guards stay deterministic (wrong base/slot would smear here).
+    var a: [3]CW
+    a[0].x = 0
+    a[0].y = 0
+    a[1].x = 5
+    a[1].y = 0
+    a[2].x = 0
+    a[2].y = 0
+    a[1].x += 5
+    if !(a[1].x == 10 && a[1].y == 0 && a[0].x == 0 && a[2].x == 0) {
+        t.fail("compound field local: garbage readback\n")
+    }
+}
+
+@test
+fn compoundByteField() with (t: testing.Testing) {
+    var a: [2]CB
+    a[0].b = 200
+    a[0].pad = 0
+    a[1].b = 0
+    a[1].pad = 0
+    a[0].b += 55
+    if !(a[0].b == 255 && a[1].b == 0 && a[0].pad == 0) {
+        t.fail("compound byte field: garbage readback\n")
+    }
+}
+
+@test
+fn compoundGuards() with (t: testing.Testing) {
+    // Scalar compound and index-compound stay correct (regression guards).
+    var x: i64 = 1
+    x += 2
+    if x != 3 {
+        t.fail("scalar compound regressed\n")
+    }
+    var a: [2]i64
+    a[1] = 4
+    a[1] += 3
+    if a[1] != 7 {
+        t.fail("index compound regressed\n")
+    }
+    a[0] = 9
+    if a[0] != 9 {
+        t.fail("plain index assign regressed\n")
+    }
+}
+
+fn oob_compound_touch() {
+    // JOG-002.33/bounds ordering: the compound READ must bounds-check the
+    // index before loading; the store path already does (guard both halves).
+    var a: [3]CW
+    a[5].x += 1
+}
+
+@test
+fn compoundFieldOobPanics() with (t: testing.Testing) {
+    t.expectPanic(() -> { oob_compound_touch() })
+}

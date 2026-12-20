@@ -416,6 +416,18 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
         ms[0] = .{ .pointer_recv = false, .name = "message", .params = &.{}, .contexts = &.{}, .ret = str_te };
         try ifaces.put(a, "error", .{ .methods = ms });
     }
+    // JOG-002.31: `Ordering` is the core comparison enum (core/scalar.jog:
+    // `enum Ordering: i8 { Less = -1, Equal = 0, Greater = 1 }`). Transitional
+    // builtin until the prelude loads (JOG-95); keep in sync with
+    // src/check/check.zig. A unit-declared `enum Ordering` overwrites this in
+    // the decl scan below.
+    {
+        const ordering_variants = try a.alloc(EnumVariantVal, 3);
+        ordering_variants[0] = .{ .name = "Less", .value = -1 };
+        ordering_variants[1] = .{ .name = "Equal", .value = 0 };
+        ordering_variants[2] = .{ .name = "Greater", .value = 1 };
+        try enums.put(a, "Ordering", .{ .variants = ordering_variants, .has_payload = false, .max_fields = 0 });
+    }
     var fn_infos: std.StringHashMapUnmanaged(FnInfo) = .{};
     var vtables: std.ArrayListUnmanaged(VTable) = .{};
     var vtable_map: std.StringHashMapUnmanaged(u32) = .{};
@@ -2778,14 +2790,27 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                         }
                         break :blk d;
                     } else if (as.field) |fa| {
-                        const base = try lowerExpr(ctx, fa.base);
+                        const base = if (fa.base.* == .index) elem_addr: {
+                            // JOG-002.33: same element-storage rule as the plain
+                            // store (JOG-002.28) — read from element storage, not a
+                            // fresh ret_alloc header copy.
+                            const ix = fa.base.index;
+                            try maybeBoundsCheck(ctx, ix.base, ix.index);
+                            break :elem_addr try lowerIndexAddr(ctx, ix.base, ix.index);
+                        } else try lowerExpr(ctx, fa.base);
                         const off = try fieldOffset(ctx, fa.base, fa.name);
                         const addr = try ctx.fresh();
                         const off_s = try ctx.fresh();
                         try ctx.emit(.{ .op = .iconst, .dst = off_s, .aux = off });
                         try ctx.emit(.{ .op = .add, .dst = addr, .src0 = base, .src1 = off_s });
                         const d = try ctx.fresh();
-                        try ctx.emit(.{ .op = .load, .dst = d, .src0 = addr });
+                        // JOG-002.33: width-aware read — a byte field must load8,
+                        // not qword-load (which smears neighbours into the value).
+                        if (try fieldSizeBytes(ctx, fa.base, fa.name) == 1) {
+                            try ctx.emit(.{ .op = .load8, .dst = d, .src0 = addr });
+                        } else {
+                            try ctx.emit(.{ .op = .load, .dst = d, .src0 = addr });
+                        }
                         break :blk d;
                     } else if (as.deref) |ptr_e| {
                         const addr = try lowerExpr(ctx, ptr_e);
@@ -3337,6 +3362,13 @@ fn inferMetaFromExpr(ctx: *Ctx, e: *ast.Expr) ?SlotMeta {
             elem.* = .{ .name = "byte" };
             _ = ensureSliceStruct(ctx.a, ctx.structs, elem) catch return null;
             // Nominal `str` so method calls (`s.starts_with`) resolve.
+            return .{ .kind = .struct_ptr, .type_name = "str" };
+        },
+        .interp => {
+            // Literal-only interp lowers to a real str slice header (JOG-002.30).
+            const elem = ctx.a.create(ast.TypeExpr) catch return null;
+            elem.* = .{ .name = "byte" };
+            _ = ensureSliceStruct(ctx.a, ctx.structs, elem) catch return null;
             return .{ .kind = .struct_ptr, .type_name = "str" };
         },
         .force_unwrap => |inner| {
@@ -4653,15 +4685,8 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             return ptr;
         },
         .interp => |ip| {
-            // Lower to concatenated string in a fresh buffer via runtime print-style join:
-            // For surface: build one string in the string table by evaluating int parts to decimal
-            // at compile time when possible; otherwise allocate and... keep simple: only support
-            // text + int/ident by formatting into a single compile-time string when all static,
-            // else panic with unsupported. Practical path: concatenate text parts and stringify
-            // ints at runtime into a fixed buffer via jogrt_alloc + manual digits — too heavy.
-            // Minimal: flatten text-only; for expr parts emit decimal via a small helper pattern
-            // stored as string "0" placeholders — actually use print to a buffer.
-            // Ship: join text parts; for each expr, if int literal append digits; else append "?".
+            // Literal-only flattening (JOG-002.30): text + int/string literal
+            // parts; non-literal parts are a check error.
             var buf: std.ArrayListUnmanaged(u8) = .{};
             for (ip.parts) |p| {
                 switch (p) {
@@ -4674,20 +4699,13 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                         } else if (ex.* == .string) {
                             try buf.appendSlice(ctx.a, ex.string);
                         } else {
-                            // Runtime: evaluate to i64 and append decimal digits into heap buffer.
-                            // Fallback marker — still evaluate for side effects.
-                            _ = try lowerExpr(ctx, ex);
-                            try buf.appendSlice(ctx.a, "?");
+                            // non-literal parts are a check error (JOG-002.30); check runs before lowering
+                            unreachable;
                         }
                     },
                 }
             }
-            const s = try buf.toOwnedSlice(ctx.a);
-            const idx: i64 = @intCast(ctx.strings.items.len);
-            try ctx.strings.append(ctx.a, s);
-            const d = try ctx.fresh();
-            try ctx.emit(.{ .op = .saddr, .dst = d, .aux = idx });
-            return d;
+            return try lowerStringSlice(ctx, buf.items);
         },
         .try_cast => |c| {
             // as? T — for now same as cast but null on failure is not checked; return value.
@@ -7473,6 +7491,7 @@ fn isStrLikeName(name: []const u8) bool {
 
 fn isStrLikeExpr(ctx: *Ctx, e: *ast.Expr) bool {
     if (e.* == .string) return true;
+    if (e.* == .interp) return true;
     if (inferMetaFromExpr(ctx, e)) |m| {
         if (m.kind == .struct_ptr and isStrLikeName(m.type_name)) return true;
     }

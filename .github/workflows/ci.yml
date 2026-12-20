@@ -26,6 +26,9 @@ jobs:
         run: |
           ./zig-out/bin/jog check std/math
           ./zig-out/bin/jog check std/c
+          ./zig-out/bin/jog check std/cmp/cmp.jog
+          ./zig-out/bin/jog check std/json
+          ./zig-out/bin/jog check std/map
 
       - name: jog test sample corpus
         run: ./zig-out/bin/jog test testdata/jog_test_smoke
