@@ -1012,15 +1012,23 @@ fn checkExpr(
                         }
                     },
                     .shl, .shr => {
-                        if (rhs < 0 or rhs >= 64) try emitDiag(a, diags, e, 1, 1, "constant shift past bit width");
-                        // Rejected paths don't need an exact value; stay in i128 (+/-2^127).
-                        if (rhs >= 0 and rhs < 128) result = if (b.op == .shl) lhs << @as(u7, @intCast(rhs)) else lhs >> @as(u7, @intCast(rhs));
+                        if (rhs < 0 or rhs >= 64) {
+                            try emitDiag(a, diags, e, 1, 1, "constant shift past bit width");
+                        } else {
+                            result = if (b.op == .shl) lhs << @as(u7, @intCast(rhs)) else lhs >> @as(u7, @intCast(rhs));
+                        }
                     },
-                    else => result = switch (b.op) {
-                        .add => lhs + rhs,
-                        .sub => lhs - rhs,
-                        .mul => lhs * rhs,
-                        else => unreachable,
+                    else => {
+                        // Literals span the full i128 range, so the op itself can
+                        // overflow i128 before the i64 gate — use checked across.
+                        const out = switch (b.op) {
+                            .add => @addWithOverflow(lhs, rhs),
+                            .sub => @subWithOverflow(lhs, rhs),
+                            .mul => @mulWithOverflow(lhs, rhs),
+                            else => unreachable,
+                        };
+                        result = out[0];
+                        if (out[1] != 0) try emitDiag(a, diags, e, 1, 1, "constant overflow");
                     },
                 }
                 if (result < @as(i128, std.math.minInt(i64)) or result > @as(i128, std.math.maxInt(i64))) {
