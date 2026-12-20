@@ -4294,6 +4294,7 @@ fn isFloatish(ctx: *Ctx, e: *ast.Expr) bool {
 
 const overflow_sub: i64 = 0x200;
 const overflow_neg: i64 = 0x400;
+const overflow_mul: i64 = 0x800;
 
 /// Address arithmetic (`p + i`, `&x + n`) must not get the integer width check:
 /// byte-pointer adds (es == 1, raw_ptr) fall through the scaled-pointer path as
@@ -4523,7 +4524,11 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                     if (!use_float and !isPtrArithExpr(ctx, b.left) and !isPtrArithExpr(ctx, b.right))
                         try emitChkOverflow(ctx, d, l, r, overflow_sub, use_unsigned, b.left);
                 },
-                .mul => try ctx.emit(.{ .op = if (use_float) .fmul else .mul, .dst = d, .src0 = l, .src1 = r }),
+                .mul => {
+                    try ctx.emit(.{ .op = if (use_float) .fmul else .mul, .dst = d, .src0 = l, .src1 = r });
+                    if (!use_float and !isPtrArithExpr(ctx, b.left) and !isPtrArithExpr(ctx, b.right))
+                        try emitChkOverflow(ctx, d, l, r, overflow_mul, use_unsigned, b.left);
+                },
                 .div => try ctx.emit(.{ .op = if (use_float) .fdiv else if (use_unsigned) .udiv else .div, .dst = d, .src0 = l, .src1 = r }),
                 .rem => try ctx.emit(.{ .op = if (use_unsigned) .urem else .rem, .dst = d, .src0 = l, .src1 = r }),
                 .eq, .neq => {

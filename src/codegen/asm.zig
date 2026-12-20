@@ -269,11 +269,46 @@ fn emitInst(writer: anytype, prog: *const ir.Program, fname: []const u8, ninst: 
             const is_unsigned = (inst.aux & 0x100) != 0;
             const is_sub = (inst.aux & 0x200) != 0;
             const is_neg = (inst.aux & 0x400) != 0;
+            const is_mul = (inst.aux & 0x800) != 0;
             if (is_neg and is_unsigned) {
                 // Unsigned negation is modular; it cannot overflow.
             } else {
                 if (bits == 0) {
-                    if (is_neg) {
+                    if (is_mul) {
+                        // word 64-bit mul: divide-check the wrapped product.
+                        // a=src1, b=args[0], r=src0.
+                        if (is_unsigned) {
+                            // panic iff a != 0 && b > maxU64 / a
+                            try writer.print("  mov rcx, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+                            try writer.writeAll("  test rcx, rcx\n");
+                            try writer.print("  jz .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                            try writer.writeAll("  mov rax, -1\n");
+                            try writer.writeAll("  xor rdx, rdx\n");
+                            try writer.writeAll("  div rcx\n");
+                            try writer.print("  cmp rax, qword ptr [rbp - {d}]\n", .{slot(inst.args[0])});
+                            try writer.print("  jae .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                        } else {
+                            // panic iff b != 0 && a != 0 && (b == -1 ? a == INT64_MIN : r / b != a)
+                            try writer.print("  mov rcx, qword ptr [rbp - {d}]\n", .{slot(inst.args[0])});
+                            try writer.writeAll("  test rcx, rcx\n");
+                            try writer.print("  jz .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                            try writer.writeAll("  cmp rcx, -1\n");
+                            try writer.print("  jne .Lchk_mul_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                            try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+                            try writer.writeAll("  mov rcx, 0x8000000000000000\n");
+                            try writer.writeAll("  cmp rax, rcx\n");
+                            try writer.print("  jne .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                            // b == -1 && a == INT64_MIN: idiv would trap, go straight to panic
+                            try writer.print("  jmp .Lchk_have_overflow_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                            try writer.print(".Lchk_mul_{s}_{d}:\n", .{ mangle(fname), inst.dst });
+                            try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src0)});
+                            try writer.writeAll("  cqo\n");
+                            try writer.writeAll("  idiv rcx\n");
+                            try writer.print("  cmp rax, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+                            try writer.print("  je .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                        }
+                        try writer.print(".Lchk_have_overflow_{s}_{d}:\n", .{ mangle(fname), inst.dst });
+                    } else if (is_neg) {
                         try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
                         try writer.writeAll("  mov rcx, 0x8000000000000000\n");
                         try writer.writeAll("  cmp rax, rcx\n");

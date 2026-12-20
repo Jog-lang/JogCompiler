@@ -305,11 +305,20 @@ fn emitInst(writer: anytype, prog: *const ir.Program, fname: []const u8, ninst: 
             const is_unsigned = (inst.aux & 0x100) != 0;
             const is_sub = (inst.aux & 0x200) != 0;
             const is_neg = (inst.aux & 0x400) != 0;
+            const is_mul = (inst.aux & 0x800) != 0;
             if (is_neg and is_unsigned) {
                 // Unsigned negation is modular; it cannot overflow.
             } else if (bits == 0) {
                 try writer.writeAll("  {\n");
-                if (is_neg) {
+                if (is_mul) {
+                    if (is_unsigned) {
+                        // panic iff a != 0 && b > maxU64 / a; a=src1, b=args[0]
+                        try writer.print("    if (s[{d}] != 0 && (uint64_t)s[{d}] > 0xFFFFFFFFFFFFFFFFULL / (uint64_t)s[{d}]) jogrt_panic(jog_overflow_msg, 24);\n", .{ inst.src1, inst.args[0], inst.src1 });
+                    } else {
+                        // panic iff b != 0 && a != 0 && (b == -1 ? a == INT64_MIN : r / b != a)
+                        try writer.print("    if ((s[{d}] != 0 && s[{d}] != 0 && (s[{d}] == -1 ? (s[{d}] == (int64_t)0x8000000000000000ULL) : (s[{d}] / s[{d}] != s[{d}])))) jogrt_panic(jog_overflow_msg, 24);\n", .{ inst.args[0], inst.src1, inst.args[0], inst.src1, inst.src0, inst.args[0], inst.src1 });
+                    }
+                } else if (is_neg) {
                     try writer.print("    if (s[{d}] == (int64_t)0x8000000000000000ULL) jogrt_panic(jog_overflow_msg, 24);\n", .{inst.src1});
                 } else if (is_unsigned) {
                     const a1: u32 = if (is_sub) inst.src1 else inst.src0;
