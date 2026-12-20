@@ -154,6 +154,9 @@ pub fn emit(allocator: std.mem.Allocator, program: *const ir.Program, writer: an
     if (program.strings.len > 0) try writer.writeAll("\n");
 
     try writer.writeAll("static const char jog_narrow_msg[] = \"panic: narrow cast overflow\\n\";\n\n");
+    try writer.writeAll("static const char jog_overflow_msg[] = \"panic: integer overflow\\n\";\n\n");
+    try writer.writeAll("static const char jog_div_msg[] = \"panic: division by zero\\n\";\n\n");
+    try writer.writeAll("static const char jog_shift_msg[] = \"panic: shift overflow\\n\";\n\n");
 
     for (program.funcs) |f| {
         const is_main = std.mem.eql(u8, f.name, "main");
@@ -212,14 +215,14 @@ fn writeJogFnName(writer: anytype, name: []const u8) !void {
 /// Emitting `extern intptr_t name()` conflicts with the real C decls under emcc.
 fn isLibcHeaderSymbol(name: []const u8) bool {
     const names = [_][]const u8{
-        "getenv",  "strcmp",  "strlen",  "memcpy",  "memset",  "memmove",
-        "malloc",  "free",    "calloc",  "realloc", "abort",   "exit",
-        "fopen",   "fclose",  "fread",   "fwrite",  "fprintf", "printf",
-        "snprintf","write",   "read",    "close",   "lseek",
-        "strdup",  "strndup", "strchr",  "strrchr", "strstr",  "memcmp",
-        "strcpy",  "strncpy", "strcat",  "strncat", "atoi",    "atol",
-        "qsort",   "bsearch", "abs",     "labs",    "putchar", "puts",
-        "getchar", "getc",    "putc",    "fgetc",   "fputc",
+        "getenv",   "strcmp", "strlen",  "memcpy",  "memset",  "memmove",
+        "malloc",   "free",   "calloc",  "realloc", "abort",   "exit",
+        "fopen",    "fclose", "fread",   "fwrite",  "fprintf", "printf",
+        "snprintf", "write",  "read",    "close",   "lseek",   "strdup",
+        "strndup",  "strchr", "strrchr", "strstr",  "memcmp",  "strcpy",
+        "strncpy",  "strcat", "strncat", "atoi",    "atol",    "qsort",
+        "bsearch",  "abs",    "labs",    "putchar", "puts",    "getchar",
+        "getc",     "putc",   "fgetc",   "fputc",
     };
     for (names) |n| {
         if (std.mem.eql(u8, name, n)) return true;
@@ -297,6 +300,78 @@ fn emitInst(writer: anytype, prog: *const ir.Program, fname: []const u8, ninst: 
                 try writer.print("    s[{d}] = v;\n", .{inst.dst});
             }
             try writer.writeAll("  }\n");
+        },
+        .chk_overflow => {
+            // aux = bits | (sub ? 0x200 : 0) | (neg ? 0x400 : 0) | (unsigned ? 0x100 : 0)
+            const bits: u8 = @intCast(inst.aux & 0xff);
+            const is_unsigned = (inst.aux & 0x100) != 0;
+            const is_sub = (inst.aux & 0x200) != 0;
+            const is_neg = (inst.aux & 0x400) != 0;
+            const is_mul = (inst.aux & 0x800) != 0;
+            if (is_neg and is_unsigned) {
+                // Unsigned negation is modular; it cannot overflow.
+            } else if (bits == 0) {
+                try writer.writeAll("  {\n");
+                if (is_mul) {
+                    if (is_unsigned) {
+                        // panic iff a != 0 && b > maxU64 / a; a=src1, b=args[0]
+                        try writer.print("    if (s[{d}] != 0 && (uint64_t)s[{d}] > 0xFFFFFFFFFFFFFFFFULL / (uint64_t)s[{d}]) jogrt_panic(jog_overflow_msg, 24);\n", .{ inst.src1, inst.args[0], inst.src1 });
+                    } else {
+                        // panic iff b != 0 && a != 0 && (b == -1 ? a == INT64_MIN : r / b != a)
+                        try writer.print("    if ((s[{d}] != 0 && s[{d}] != 0 && (s[{d}] == -1 ? (s[{d}] == (int64_t)0x8000000000000000ULL) : (s[{d}] / s[{d}] != s[{d}])))) jogrt_panic(jog_overflow_msg, 24);\n", .{ inst.args[0], inst.src1, inst.args[0], inst.src1, inst.src0, inst.args[0], inst.src1 });
+                    }
+                } else if (is_neg) {
+                    try writer.print("    if (s[{d}] == (int64_t)0x8000000000000000ULL) jogrt_panic(jog_overflow_msg, 24);\n", .{inst.src1});
+                } else if (is_unsigned) {
+                    const a1: u32 = if (is_sub) inst.src1 else inst.src0;
+                    const a2: u32 = if (is_sub) inst.args[0] else inst.src1;
+                    try writer.print("    if ((uint64_t)s[{d}] < (uint64_t)s[{d}]) jogrt_panic(jog_overflow_msg, 24);\n", .{ a1, a2 });
+                } else if (is_sub) {
+                    try writer.print("    if (((s[{d}] ^ s[{d}]) < 0) && ((s[{d}] ^ s[{d}]) < 0)) jogrt_panic(jog_overflow_msg, 24);\n", .{ inst.src1, inst.args[0], inst.src0, inst.src1 });
+                } else {
+                    try writer.print("    if (((s[{d}] ^ s[{d}]) >= 0) && ((s[{d}] ^ s[{d}]) < 0)) jogrt_panic(jog_overflow_msg, 24);\n", .{ inst.src1, inst.args[0], inst.src0, inst.src1 });
+                }
+                try writer.writeAll("  }\n");
+            } else if (is_unsigned) {
+                const mask: u64 = (@as(u64, 1) << @as(u6, @intCast(bits))) - 1;
+                try writer.writeAll("  {\n");
+                try writer.print("    if (((uint64_t)s[{d}] & ~(uint64_t){d}ULL) != 0) jogrt_panic(jog_overflow_msg, 24);\n", .{ inst.src0, mask });
+                try writer.writeAll("  }\n");
+            } else {
+                const shift: u32 = 64 - bits;
+                try writer.writeAll("  {\n");
+                try writer.print("    if (((int64_t)((uint64_t)s[{d}] << {d})) >> {d} != s[{d}]) jogrt_panic(jog_overflow_msg, 24);\n", .{ inst.src0, shift, shift, inst.src0 });
+                try writer.writeAll("  }\n");
+            }
+        },
+        .chk_div => {
+            // aux = bits | (unsigned ? 0x100 : 0); src0 = DIVISOR slot,
+            // src1 = DIVIDEND slot (NOT the chk_overflow result/first-operand
+            // convention). Emitted BEFORE the divider op.
+            const bits: u8 = @intCast(inst.aux & 0xff);
+            const is_unsigned = (inst.aux & 0x100) != 0;
+            try writer.print("    if (s[{d}] == 0) jogrt_panic(jog_div_msg, 24);\n", .{inst.src0});
+            if (!is_unsigned and bits == 0) {
+                // signed word min / -1 is the only trap beyond div-by-zero
+                try writer.print("    if (s[{d}] == -1 && s[{d}] == (int64_t)0x8000000000000000ULL) jogrt_panic(jog_overflow_msg, 24);\n", .{ inst.src0, inst.src1 });
+            }
+        },
+        .chk_shift => {
+            // aux = bits | (shl ? 0x800 : 0); src0 = SHIFT-COUNT slot,
+            // src1 = VALUE slot (reversed vs chk_overflow). count >= w all
+            // shifts; `<<` also panics on nonzero shifted-out high bits.
+            const bits: u8 = @intCast(inst.aux & 0xff);
+            const is_shl = (inst.aux & 0x800) != 0;
+            const w: u32 = if (bits == 0) 64 else bits;
+            try writer.print("  if ((uint64_t)s[{d}] >= {d}ULL) jogrt_panic(jog_shift_msg, 22);\n", .{ inst.src0, w });
+            if (is_shl) {
+                if (bits != 0) {
+                    const mask: u64 = (@as(u64, 1) << @as(u6, @intCast(bits))) - 1;
+                    try writer.print("  if ((uint64_t)s[{d}] != 0 && (((uint64_t)s[{d}] & {d}ULL) >> ({d} - (uint64_t)s[{d}])) != 0) jogrt_panic(jog_shift_msg, 22);\n", .{ inst.src0, inst.src1, mask, w, inst.src0 });
+                } else {
+                    try writer.print("  if ((uint64_t)s[{d}] != 0 && ((uint64_t)s[{d}] >> ({d} - (uint64_t)s[{d}])) != 0) jogrt_panic(jog_shift_msg, 22);\n", .{ inst.src0, inst.src1, w, inst.src0 });
+                }
+            }
         },
         .gload => {
             if (prog.race) {

@@ -1,0 +1,6 @@
+// JOG-002.38 negative fixture: constant `1 / 0` must be diagnosed at check
+// time. Today the constant is accepted (broken baseline).
+fn main() {
+    val x = 1 / 0
+    print(x)
+}

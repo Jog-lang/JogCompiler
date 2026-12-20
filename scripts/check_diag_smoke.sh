@@ -20,6 +20,9 @@ negatives=(
   "print_i8.jog|print expects str, bytes, or an integer scalar, got 'i8'"
   "print_multiarg.jog|print takes exactly one argument"
   "interp_runtime.jog|runtime interpolation is not supported yet"
+  "const_overflow.jog|constant overflow"
+  "const_divzero.jog|division by zero"
+  "const_shift.jog|constant shift past bit width"
 )
 
 for entry in "${negatives[@]}"; do

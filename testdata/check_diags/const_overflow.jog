@@ -1,0 +1,6 @@
+// JOG-002.38 negative fixture: i64 constant `max + 1` overflows and must be
+// diagnosed at check time. Today the constant is accepted (broken baseline).
+fn main() {
+    val x = 9223372036854775807 + 1
+    print(x)
+}

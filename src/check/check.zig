@@ -214,6 +214,35 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
     // Opaque pool handle (i64-sized); with (Dispatcher) migrates stackful coros (gate 3).
     try defineBuiltin(a, &types, "Dispatcher", .{ .kind = .i64_ty, .name = "Dispatcher", .bits = 64, .unsigned = false });
 
+    // JOG-002.38: wrapping escape hatches on word-width scalars. Body-null
+    // specials (scalar.jog is never loaded; see R13): ir.zig intercepts
+    // lowerMethodOrIfaceCall on these names and emits the UNCHECKED .add/.mul.
+    // Types.md:219 — wrapping operations must be explicitly requested.
+    {
+        const wrapping = [_]struct { ty: []const u8, name: []const u8 }{
+            .{ .ty = "u64", .name = "wrappingAdd" }, .{ .ty = "u64", .name = "wrappingMul" },
+            .{ .ty = "i64", .name = "wrappingAdd" }, .{ .ty = "i64", .name = "wrappingMul" },
+        };
+        for (wrapping) |w| {
+            const te = try a.create(ast.TypeExpr);
+            te.* = .{ .name = w.ty };
+            const params = try a.alloc(ast.Param, 1);
+            params[0] = .{ .name = "o", .ty = te };
+            const stub = try a.create(ast.MethodDecl);
+            stub.* = .{
+                .pointer_recv = false,
+                .type_name = w.ty,
+                .name = w.name,
+                .params = params,
+                .contexts = &.{},
+                .ret = te,
+                .body = null,
+            };
+            const key = try std.fmt.allocPrint(a, "{s}.{s}", .{ w.ty, w.name });
+            try methods.put(a, key, stub);
+        }
+    }
+
     // Pass 1: register types, fn names, and import binds. Do not resolve expect/extern
     // signatures yet — flattened merge puts the root file before imported type aliases
     // (`c.char` in an expect fn would fail if resolved here).
@@ -992,6 +1021,53 @@ fn checkExpr(
             return ti;
         },
         .binary => |b| {
+            // JOG-002.38: fold integer constant expressions exactly in i128
+            // (Types.md:209). Replace the node in place so downstream sees the
+            // literal; diag on div-by-zero / shift-past-64 / i64-range overflow.
+            const foldable = switch (b.op) {
+                .add, .sub, .mul, .div, .rem, .shl, .shr => true,
+                else => false,
+            };
+            if (foldable and b.left.* == .int and b.right.* == .int) {
+                const lhs: i128 = b.left.int;
+                const rhs: i128 = b.right.int;
+                var result: i128 = 0;
+                switch (b.op) {
+                    .div, .rem => {
+                        if (rhs == 0) {
+                            try emitDiag(a, diags, e, 1, 1, "division by zero");
+                        } else {
+                            result = if (b.op == .div) std.math.divTrunc(i128, lhs, rhs) catch unreachable else @rem(lhs, rhs);
+                        }
+                    },
+                    .shl, .shr => {
+                        if (rhs < 0 or rhs >= 64) {
+                            try emitDiag(a, diags, e, 1, 1, "constant shift past bit width");
+                        } else {
+                            result = if (b.op == .shl) lhs << @as(u7, @intCast(rhs)) else lhs >> @as(u7, @intCast(rhs));
+                        }
+                    },
+                    else => {
+                        // Literals span the full i128 range, so the op itself can
+                        // overflow i128 before the i64 gate — use checked across.
+                        const out = switch (b.op) {
+                            .add => @addWithOverflow(lhs, rhs),
+                            .sub => @subWithOverflow(lhs, rhs),
+                            .mul => @mulWithOverflow(lhs, rhs),
+                            else => unreachable,
+                        };
+                        result = out[0];
+                        if (out[1] != 0) try emitDiag(a, diags, e, 1, 1, "constant overflow");
+                    },
+                }
+                if (result < @as(i128, std.math.minInt(i64)) or result > @as(i128, std.math.maxInt(i64))) {
+                    try emitDiag(a, diags, e, 1, 1, "constant overflow");
+                }
+                e.* = .{ .int = result };
+                const ti = try a.create(TypeInfo);
+                ti.* = .{ .kind = .i64_ty, .name = "i64", .bits = 64, .unsigned = false };
+                return ti;
+            }
             const l = try checkExpr(a, types, fns, structs, methods, scope, b.left, diags);
             const r = try checkExpr(a, types, fns, structs, methods, scope, b.right, diags);
             if (b.op == .eq or b.op == .neq) {
@@ -1013,6 +1089,17 @@ fn checkExpr(
             return l;
         },
         .unary => |u| {
+            // JOG-002.38: fold constant unary neg exactly; i64-range overflow diags.
+            if (u.op == .neg and u.expr.* == .int) {
+                const result: i128 = -u.expr.int;
+                if (result < @as(i128, std.math.minInt(i64)) or result > @as(i128, std.math.maxInt(i64))) {
+                    try emitDiag(a, diags, e, 1, 1, "constant overflow");
+                }
+                e.* = .{ .int = result };
+                const ti = try a.create(TypeInfo);
+                ti.* = .{ .kind = .i64_ty, .name = "i64", .bits = 64, .unsigned = false };
+                return ti;
+            }
             const t = try checkExpr(a, types, fns, structs, methods, scope, u.expr, diags);
             if (u.op == .addr) {
                 const ti = try a.create(TypeInfo);
@@ -1259,6 +1346,10 @@ fn checkExpr(
                 const type_name = blk: {
                     if (base_t.kind == .struct_ty) break :blk base_t.name;
                     if (base_t.kind == .iface_struct) break :blk base_t.name;
+                    // Scalar receivers (wrappingAdd/wrappingMul etc. on i64/u64)
+                    // resolve by name; other builtins just fall through to the
+                    // unknown-method diag instead of the old silent *byte mistype.
+                    if (base_t.kind == .u64_ty or base_t.kind == .i64_ty) break :blk base_t.name;
                     if (base_t.kind == .pointer) {
                         if (base_t.pointee) |po| {
                             if (po.kind == .struct_ty or po.kind == .iface_struct) break :blk po.name;

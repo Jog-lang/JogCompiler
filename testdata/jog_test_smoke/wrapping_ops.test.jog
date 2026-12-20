@@ -1,0 +1,41 @@
+import std.testing
+
+// JOG-002.38: `.wrappingAdd()`/`.wrappingMul()` on word-width scalars are the
+// explicit escape hatches from the new checked ops (Types.md:217-222). They
+// lower to the UNCHECKED .add/.mul, wrapping in two's complement. Narrow widths
+// (i8..i32) are deferred — see Friction. Rows use let-bound runtime vars so the
+// wrapping call is not const-folded at check time.
+
+@test
+fn wrappingRoundsAddU64() with (t: testing.Testing) {
+    var a = 18446744073709551615 as u64
+    t.expect(a.wrappingAdd(1) == 0)
+    t.expect(a.wrappingAdd(2) == 1)
+}
+
+@test
+fn wrappingRoundsAddI64() with (t: testing.Testing) {
+    var m = 9223372036854775807 as i64
+    t.expect(m.wrappingAdd(1) == 0 as i64 - 9223372036854775807 - 1)
+    t.expect(m.wrappingAdd(2) == 0 as i64 - 9223372036854775807)
+}
+
+@test
+fn wrappingRoundsMulU64() with (t: testing.Testing) {
+    var a = 18446744073709551615 as u64
+    t.expect(a.wrappingMul(2) == 18446744073709551614 as u64)
+}
+
+@test
+fn wrappingRoundsMulI64() with (t: testing.Testing) {
+    var m = 9223372036854775807 as i64
+    t.expect(m.wrappingMul(2) == -2)
+}
+
+// Negative control: the checked default is untouched — plain arithmetic on the
+// same values still panics.
+@test
+fn wrappingDoesNotWeakenCheckedDefaults() with (t: testing.Testing) {
+    t.expectPanic(() -> { var a = 18446744073709551615 as u64; val y = a + 1; print(y) })
+    t.expectPanic(() -> { var m = 9223372036854775807 as i64; val y = m + 1; print(y) })
+}
