@@ -1,0 +1,14 @@
+// JOG-002.31: a unit-declared enum Ordering shadows the core seed in both
+// check and ir — the seed must never leak into user types.
+enum Ordering {
+    A
+}
+
+fn main() {
+    val o = Ordering.A
+    if (o == Ordering.A) {
+        print("local ordering ok\n")
+    } else {
+        panic("local ordering compare wrong\n")
+    }
+}

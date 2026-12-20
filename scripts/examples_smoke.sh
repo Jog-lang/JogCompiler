@@ -48,6 +48,8 @@ examples=(
   embed_promo.jog
   print_int.jog
   interp_literal.jog
+  cmp_ordering.jog
+  ordering_local.jog
 )
 
 pass=0
