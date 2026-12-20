@@ -992,6 +992,45 @@ fn checkExpr(
             return ti;
         },
         .binary => |b| {
+            // JOG-002.38: fold integer constant expressions exactly in i128
+            // (Types.md:209). Replace the node in place so downstream sees the
+            // literal; diag on div-by-zero / shift-past-64 / i64-range overflow.
+            const foldable = switch (b.op) {
+                .add, .sub, .mul, .div, .rem, .shl, .shr => true,
+                else => false,
+            };
+            if (foldable and b.left.* == .int and b.right.* == .int) {
+                const lhs: i128 = b.left.int;
+                const rhs: i128 = b.right.int;
+                var result: i128 = 0;
+                switch (b.op) {
+                    .div, .rem => {
+                        if (rhs == 0) {
+                            try emitDiag(a, diags, e, 1, 1, "division by zero");
+                        } else {
+                            result = if (b.op == .div) std.math.divTrunc(i128, lhs, rhs) catch unreachable else @rem(lhs, rhs);
+                        }
+                    },
+                    .shl, .shr => {
+                        if (rhs < 0 or rhs >= 64) try emitDiag(a, diags, e, 1, 1, "constant shift past bit width");
+                        // Rejected paths don't need an exact value; stay in i128 (+/-2^127).
+                        if (rhs >= 0 and rhs < 128) result = if (b.op == .shl) lhs << @as(u7, @intCast(rhs)) else lhs >> @as(u7, @intCast(rhs));
+                    },
+                    else => result = switch (b.op) {
+                        .add => lhs + rhs,
+                        .sub => lhs - rhs,
+                        .mul => lhs * rhs,
+                        else => unreachable,
+                    },
+                }
+                if (result < @as(i128, std.math.minInt(i64)) or result > @as(i128, std.math.maxInt(i64))) {
+                    try emitDiag(a, diags, e, 1, 1, "constant overflow");
+                }
+                e.* = .{ .int = result };
+                const ti = try a.create(TypeInfo);
+                ti.* = .{ .kind = .i64_ty, .name = "i64", .bits = 64, .unsigned = false };
+                return ti;
+            }
             const l = try checkExpr(a, types, fns, structs, methods, scope, b.left, diags);
             const r = try checkExpr(a, types, fns, structs, methods, scope, b.right, diags);
             if (b.op == .eq or b.op == .neq) {
@@ -1013,6 +1052,17 @@ fn checkExpr(
             return l;
         },
         .unary => |u| {
+            // JOG-002.38: fold constant unary neg exactly; i64-range overflow diags.
+            if (u.op == .neg and u.expr.* == .int) {
+                const result: i128 = -u.expr.int;
+                if (result < @as(i128, std.math.minInt(i64)) or result > @as(i128, std.math.maxInt(i64))) {
+                    try emitDiag(a, diags, e, 1, 1, "constant overflow");
+                }
+                e.* = .{ .int = result };
+                const ti = try a.create(TypeInfo);
+                ti.* = .{ .kind = .i64_ty, .name = "i64", .bits = 64, .unsigned = false };
+                return ti;
+            }
             const t = try checkExpr(a, types, fns, structs, methods, scope, u.expr, diags);
             if (u.op == .addr) {
                 const ti = try a.create(TypeInfo);
