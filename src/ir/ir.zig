@@ -48,6 +48,10 @@ pub const Op = enum {
     neg,
     /// IEEE f64 negate (XOR sign bit); integer `neg` corrupts float payloads.
     fneg,
+    /// Panic on integer overflow; aux = bits | (unsigned ? 0x100 : 0) |
+    /// (sub ? 0x200 : 0) | (neg ? 0x400 : 0); src0 = op result slot,
+    /// src1 = first operand slot, args[0] = second operand slot (none for neg).
+    chk_overflow,
     bit_not,
     load,
     store,
@@ -4288,6 +4292,33 @@ fn isFloatish(ctx: *Ctx, e: *ast.Expr) bool {
     };
 }
 
+const overflow_sub: i64 = 0x200;
+const overflow_neg: i64 = 0x400;
+
+/// Address arithmetic (`p + i`, `&x + n`) must not get the integer width check:
+/// byte-pointer adds (es == 1, raw_ptr) fall through the scaled-pointer path as
+/// a bare `.add`, and checking them at the pointee width (e.g. 8 for `*u8`)
+/// false-panics on any real heap address.
+fn isPtrArithExpr(ctx: *Ctx, e: *ast.Expr) bool {
+    if (inferMetaFromExpr(ctx, e)) |m| {
+        return switch (m.kind) {
+            .struct_ptr, .iface_ptr, .opt_ptr, .raw_ptr, .array_ptr => true,
+            .scalar, .capture_ptr => false,
+        };
+    }
+    return false;
+}
+
+/// Emit the width-aware overflow companion check after integer add/sub/neg.
+fn emitChkOverflow(ctx: *Ctx, d: u32, a_slot: u32, b_slot: u32, kind: i64, unsigned: bool, e: *ast.Expr) LowerError!void {
+    const bits = scalarBits(resolveTypeSubst(ctx, inferTypeNameFromExpr(ctx, e) orelse "i64"));
+    // dst = the op's (fresh, per-op) result slot: it also disambiguates the asm ok-label.
+    var chk = Inst{ .op = .chk_overflow, .src0 = d, .src1 = a_slot, .dst = d };
+    chk.aux = kind | (if (unsigned) @as(i64, 0x100) else 0) | bits;
+    chk.args[0] = b_slot;
+    try ctx.emit(chk);
+}
+
 fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
     switch (e.*) {
         .ident => |name| {
@@ -4482,8 +4513,16 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             const use_float = isFloatish(ctx, b.left) or isFloatish(ctx, b.right);
             const use_unsigned = !use_float and (isUnsignedish(ctx, b.left) or isUnsignedish(ctx, b.right));
             switch (b.op) {
-                .add => try ctx.emit(.{ .op = if (use_float) .fadd else .add, .dst = d, .src0 = l, .src1 = r }),
-                .sub => try ctx.emit(.{ .op = if (use_float) .fsub else .sub, .dst = d, .src0 = l, .src1 = r }),
+                .add => {
+                    try ctx.emit(.{ .op = if (use_float) .fadd else .add, .dst = d, .src0 = l, .src1 = r });
+                    if (!use_float and !isPtrArithExpr(ctx, b.left) and !isPtrArithExpr(ctx, b.right))
+                        try emitChkOverflow(ctx, d, l, r, 0, use_unsigned, b.left);
+                },
+                .sub => {
+                    try ctx.emit(.{ .op = if (use_float) .fsub else .sub, .dst = d, .src0 = l, .src1 = r });
+                    if (!use_float and !isPtrArithExpr(ctx, b.left) and !isPtrArithExpr(ctx, b.right))
+                        try emitChkOverflow(ctx, d, l, r, overflow_sub, use_unsigned, b.left);
+                },
                 .mul => try ctx.emit(.{ .op = if (use_float) .fmul else .mul, .dst = d, .src0 = l, .src1 = r }),
                 .div => try ctx.emit(.{ .op = if (use_float) .fdiv else if (use_unsigned) .udiv else .div, .dst = d, .src0 = l, .src1 = r }),
                 .rem => try ctx.emit(.{ .op = if (use_unsigned) .urem else .rem, .dst = d, .src0 = l, .src1 = r }),
@@ -4582,11 +4621,15 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             const v = try lowerExpr(ctx, u.expr);
             const d = try ctx.fresh();
             switch (u.op) {
-                .neg => try ctx.emit(.{
-                    .op = if (isFloatish(ctx, u.expr)) .fneg else .neg,
-                    .dst = d,
-                    .src0 = v,
-                }),
+                .neg => {
+                    const use_float = isFloatish(ctx, u.expr);
+                    try ctx.emit(.{
+                        .op = if (use_float) .fneg else .neg,
+                        .dst = d,
+                        .src0 = v,
+                    });
+                    if (!use_float and !isPtrArithExpr(ctx, u.expr)) try emitChkOverflow(ctx, d, v, none, overflow_neg, isUnsignedish(ctx, u.expr), u.expr);
+                },
                 .bit_not => try ctx.emit(.{ .op = .bit_not, .dst = d, .src0 = v }),
                 .not => {
                     const z = try ctx.fresh();
@@ -5695,7 +5738,7 @@ fn lowerSelectBlock(ctx: *Ctx, sb: ast.SelectBlock) LowerError!u32 {
 fn scalarBits(name: []const u8) i64 {
     if (std.mem.eql(u8, name, "u16") or std.mem.eql(u8, name, "i16")) return 16;
     if (std.mem.eql(u8, name, "u32") or std.mem.eql(u8, name, "i32")) return 32;
-    if (std.mem.eql(u8, name, "byte") or std.mem.eql(u8, name, "u8")) return 8;
+    if (std.mem.eql(u8, name, "byte") or std.mem.eql(u8, name, "u8") or std.mem.eql(u8, name, "i8")) return 8;
     if (std.mem.eql(u8, name, "bool")) return 1;
     return 0;
 }

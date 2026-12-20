@@ -144,6 +144,9 @@ pub fn emit(allocator: std.mem.Allocator, program: *const ir.Program, writer: an
     try writer.writeAll("jog_narrow_msg:\n");
     try writer.writeAll("  .ascii \"panic: narrow cast overflow\\n\"\n");
     try writer.writeAll("jog_narrow_msg_len = . - jog_narrow_msg\n");
+    try writer.writeAll("jog_overflow_msg:\n");
+    try writer.writeAll("  .ascii \"panic: integer overflow\\n\"\n");
+    try writer.writeAll("jog_overflow_msg_len = . - jog_overflow_msg\n");
     for (program.strings, 0..) |s, i| {
         try writer.print("jog_str_{d}:\n", .{i});
         try writer.writeAll("  .byte ");
@@ -259,6 +262,75 @@ fn emitInst(writer: anytype, prog: *const ir.Program, fname: []const u8, ninst: 
                 try writer.writeAll("  and rax, rcx\n");
             }
             try writer.print("  mov qword ptr [rbp - {d}], rax\n", .{slot(inst.dst)});
+        },
+        .chk_overflow => {
+            // aux = bits | (sub ? 0x200 : 0) | (neg ? 0x400 : 0) | (unsigned ? 0x100 : 0)
+            const bits: u8 = @intCast(inst.aux & 0xff);
+            const is_unsigned = (inst.aux & 0x100) != 0;
+            const is_sub = (inst.aux & 0x200) != 0;
+            const is_neg = (inst.aux & 0x400) != 0;
+            if (is_neg and is_unsigned) {
+                // Unsigned negation is modular; it cannot overflow.
+            } else {
+                if (bits == 0) {
+                    if (is_neg) {
+                        try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+                        try writer.writeAll("  mov rcx, 0x8000000000000000\n");
+                        try writer.writeAll("  cmp rax, rcx\n");
+                        try writer.print("  jne .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                    } else if (is_unsigned) {
+                        if (is_sub) {
+                            // unsigned sub overflows (borrows) iff a < b
+                            try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+                            try writer.print("  cmp rax, qword ptr [rbp - {d}]\n", .{slot(inst.args[0])});
+                        } else {
+                            // unsigned add overflows (carries) iff r < a
+                            try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src0)});
+                            try writer.print("  cmp rax, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+                        }
+                        try writer.print("  jae .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                    } else if (is_sub) {
+                        // signed sub overflows iff (a^b)<0 && (r^a)<0
+                        try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+                        try writer.print("  xor rax, qword ptr [rbp - {d}]\n", .{slot(inst.args[0])});
+                        try writer.print("  jns .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                        try writer.print("  mov rdx, qword ptr [rbp - {d}]\n", .{slot(inst.src0)});
+                        try writer.print("  xor rdx, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+                        try writer.print("  jns .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                    } else {
+                        // signed add overflows iff (a^b)>=0 && (r^a)<0
+                        try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+                        try writer.print("  xor rax, qword ptr [rbp - {d}]\n", .{slot(inst.args[0])});
+                        try writer.print("  js .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                        try writer.print("  mov rdx, qword ptr [rbp - {d}]\n", .{slot(inst.src0)});
+                        try writer.print("  xor rdx, qword ptr [rbp - {d}]\n", .{slot(inst.src1)});
+                        try writer.print("  jns .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                    }
+                } else if (is_unsigned) {
+                    // narrow unsigned: overflow iff any set bit above the width
+                    const mask: u64 = (@as(u64, 1) << @as(u6, @intCast(bits))) - 1;
+                    try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src0)});
+                    try writer.print("  mov rcx, {d}\n", .{mask});
+                    try writer.writeAll("  not rcx\n");
+                    try writer.writeAll("  and rax, rcx\n");
+                    try writer.print("  jz .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                } else {
+                    // narrow signed: overflow iff sign-extension of r differs from r
+                    const shift: u32 = 64 - bits;
+                    try writer.print("  mov rax, qword ptr [rbp - {d}]\n", .{slot(inst.src0)});
+                    try writer.writeAll("  mov rdx, rax\n");
+                    try writer.print("  mov rcx, {d}\n", .{shift});
+                    try writer.writeAll("  shl rdx, cl\n");
+                    try writer.writeAll("  sar rdx, cl\n");
+                    try writer.writeAll("  cmp rax, rdx\n");
+                    try writer.print("  je .Lchk_ok_{s}_{d}\n", .{ mangle(fname), inst.dst });
+                }
+                try writer.writeAll("  lea rdi, [rip + jog_overflow_msg]\n");
+                try writer.writeAll("  mov esi, 24\n");
+                try writer.writeAll("  call jogrt_panic\n");
+                try writer.writeAll("  ud2\n");
+                try writer.print(".Lchk_ok_{s}_{d}:\n", .{ mangle(fname), inst.dst });
+            }
         },
         .gload => {
             const gi: usize = @intCast(inst.aux);
