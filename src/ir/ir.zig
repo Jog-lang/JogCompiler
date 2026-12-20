@@ -2778,14 +2778,27 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                         }
                         break :blk d;
                     } else if (as.field) |fa| {
-                        const base = try lowerExpr(ctx, fa.base);
+                        const base = if (fa.base.* == .index) elem_addr: {
+                            // JOG-002.33: same element-storage rule as the plain
+                            // store (JOG-002.28) — read from element storage, not a
+                            // fresh ret_alloc header copy.
+                            const ix = fa.base.index;
+                            try maybeBoundsCheck(ctx, ix.base, ix.index);
+                            break :elem_addr try lowerIndexAddr(ctx, ix.base, ix.index);
+                        } else try lowerExpr(ctx, fa.base);
                         const off = try fieldOffset(ctx, fa.base, fa.name);
                         const addr = try ctx.fresh();
                         const off_s = try ctx.fresh();
                         try ctx.emit(.{ .op = .iconst, .dst = off_s, .aux = off });
                         try ctx.emit(.{ .op = .add, .dst = addr, .src0 = base, .src1 = off_s });
                         const d = try ctx.fresh();
-                        try ctx.emit(.{ .op = .load, .dst = d, .src0 = addr });
+                        // JOG-002.33: width-aware read — a byte field must load8,
+                        // not qword-load (which smears neighbours into the value).
+                        if (try fieldSizeBytes(ctx, fa.base, fa.name) == 1) {
+                            try ctx.emit(.{ .op = .load8, .dst = d, .src0 = addr });
+                        } else {
+                            try ctx.emit(.{ .op = .load, .dst = d, .src0 = addr });
+                        }
                         break :blk d;
                     } else if (as.deref) |ptr_e| {
                         const addr = try lowerExpr(ctx, ptr_e);
