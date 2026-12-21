@@ -2476,7 +2476,11 @@ fn metaForTypeExpr(a: std.mem.Allocator, te: *ast.TypeExpr, structs: *std.String
                 _ = try ensureSliceStruct(a, structs, elem);
                 return .{ .kind = .struct_ptr, .type_name = n };
             }
-            return metaForTypeName(n, ifaces);
+            // JOG-002.42: ifaces/structs maps are keyed by leaf (flattened
+            // import merge); contexts already strip via typeExprName. Without
+            // this, an imported iface param lowers as struct_ptr "pkg.Name"
+            // and method calls die UnknownName.
+            return metaForTypeName(typeNameLeaf(n), ifaces);
         },
         .named_app => |na| {
             const mangled = try mangleNamedApp(a, na.name, na.args);
