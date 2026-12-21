@@ -128,6 +128,8 @@ fn buildNative(
     defer allocator.free(rt_race);
     const rt_io = try std.fs.path.join(allocator, &.{ rt, "jogrt_io.c" });
     defer allocator.free(rt_io);
+    const rt_envp = try std.fs.path.join(allocator, &.{ rt, "jogrt_envp.c" });
+    defer allocator.free(rt_envp);
     const rt_fuzz = try std.fs.path.join(allocator, &.{ rt, "jogrt_fuzz.c" });
     defer allocator.free(rt_fuzz);
     const rt_start = try std.fs.path.join(allocator, &.{ rt, "linux_x64_start.s" });
@@ -138,8 +140,10 @@ fn buildNative(
     // -fno-sanitize=all keeps jogrt_scope/chan/race.c freestanding (no ubsan→getauxval).
     try argv.appendSlice(allocator, &.{ "zig", "cc", "-no-pie", "-fno-sanitize=all", "-o", out_path, asm_path, rt_main, rt_coro, rt_scope, rt_chan, rt_race });
     // std.io / std.fs need errno + stdin helpers; only with libc (fopen path).
+    // jogrt_environ lives in jogrt_envp.c (libc's live `environ`, JOG-002.43).
     if (program.needs_libc) {
         try argv.append(allocator, rt_io);
+        try argv.append(allocator, rt_envp);
     }
     // Coverage-guided fuzz runtime (fopen + printf); only when instrumenting.
     if (program.fuzz_instrument) {

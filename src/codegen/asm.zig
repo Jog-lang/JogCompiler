@@ -26,11 +26,12 @@ pub fn emit(allocator: std.mem.Allocator, program: *const ir.Program, writer: an
             try writer.print(".type {s}, @function\n", .{mangle(f.name)});
         }
         try writer.print("{s}:\n", .{mangle(f.name)});
-        // Capture process argc/argv/envp at `main` entry (CRT / freestanding _start).
+        // Capture process argc/argv at `main` entry (CRT / freestanding _start).
+        // envp is no longer snapshotted — jogrt_environ reads libc's live
+        // `environ` (JOG-002.43).
         if (std.mem.eql(u8, f.name, "main")) {
             try writer.writeAll("  mov qword ptr [rip + jogrt_argc_val], rdi\n");
             try writer.writeAll("  mov qword ptr [rip + jogrt_argv_base], rsi\n");
-            try writer.writeAll("  mov qword ptr [rip + jogrt_envp_base], rdx\n");
             if (program.race) {
                 try writer.writeAll("  call jogrt_race_enable\n");
             }

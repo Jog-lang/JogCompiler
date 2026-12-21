@@ -31,9 +31,6 @@ jogrt_argc_val:
 .globl jogrt_argv_base
 jogrt_argv_base:
   .zero 8
-.globl jogrt_envp_base
-jogrt_envp_base:
-  .zero 8
 # Linked list of panic-recovery frames (jogrt_panic_call / jogrt_panic).
 jogrt_panic_stack:
   .zero 8
@@ -60,12 +57,6 @@ jogrt_arg_ptr:
   ret
 1:
   xor eax, eax
-  ret
-
-.globl jogrt_environ
-.type jogrt_environ, @function
-jogrt_environ:
-  mov rax, qword ptr [rip + jogrt_envp_base]
   ret
 
 .globl jogrt_print
