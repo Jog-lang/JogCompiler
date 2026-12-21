@@ -18,3 +18,21 @@ fn presentEnv() with (t: testing.Testing) {
 fn pidPositive() with (t: testing.Testing) {
     t.expect(pid() > 0)
 }
+
+@test
+fn environWalk() with (t: testing.Testing) {
+    t.expect(setenv("JOG_W7_ENV_PROBE", "wave7"))
+    val xs = environ()
+    var found = false
+    var i: usize = 0
+    for i < xs.len {
+        val s = xs.get(i)
+        if s.equals_ignore_case("JOG_W7_ENV_PROBE=wave7") {
+            found = true
+        }
+        i = i + 1
+    }
+    t.expect(found)
+    free_environ(xs)
+    t.expect(unsetenv("JOG_W7_ENV_PROBE"))
+}

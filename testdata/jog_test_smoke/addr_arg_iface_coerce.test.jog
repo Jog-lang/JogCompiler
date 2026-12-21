@@ -1,0 +1,68 @@
+import std.arena
+import std.mem
+import std.testing
+
+// JOG-002.40: &x in argument/var-init position must coerce identically to the
+// value form (mirrors the context-position rule, JOG-002.13 / PR #98).
+// JOG-002.42: imported iface-typed params must lower method calls (leaf name).
+
+interface struct Greeter {
+    fn greet(): i64
+}
+
+struct Widget2 {
+    a: i64
+    b: i64
+}
+
+fn *Widget2.greet(): i64 {
+    return self.a + self.b
+}
+
+fn take(g: Greeter): i64 {
+    return g.greet()
+}
+
+fn take_ptr(p: *Widget2): i64 {
+    return p.a
+}
+
+fn alloc_via_arg(n: usize, a: mem.Allocator): (bytes, error?) {
+    return a.alloc(n, 4)
+}
+
+@test
+fn addrArgForms() with (t: testing.Testing) {
+    var w = Widget2(a: 40, b: 2)
+    t.expect(take(w) == 42)
+    t.expect(take(&w) == 42)
+    var wp: *Widget2 = &w
+    t.expect(take(wp) == 42)
+    t.expect(take(&wp) == 42)
+    var g: Greeter = &wp
+    t.expect(g.greet() == 42)
+}
+
+@test
+fn ptrParamKeepsAddress() with (t: testing.Testing) {
+    var w = Widget2(a: 40, b: 2)
+    var wp: *Widget2 = &w
+    t.expect(take_ptr(&w) == 40)
+    t.expect(take_ptr(wp) == 40)
+}
+
+@test
+fn importedIfaceParam() with (t: testing.Testing) {
+    var arena = arena.init(128)
+    val (b, err) = alloc_via_arg(4, arena)
+    t.expect(err == null)
+    t.expect(b.len == 4)
+    val (b2, err2) = alloc_via_arg(4, &arena)
+    t.expect(err2 == null)
+    t.expect(b2.len == 4)
+    var ap: *Arena = &arena
+    val (b3, err3) = alloc_via_arg(4, &ap)
+    t.expect(err3 == null)
+    t.expect(b3.len == 4)
+    arena.release()
+}

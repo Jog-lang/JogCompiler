@@ -2476,7 +2476,11 @@ fn metaForTypeExpr(a: std.mem.Allocator, te: *ast.TypeExpr, structs: *std.String
                 _ = try ensureSliceStruct(a, structs, elem);
                 return .{ .kind = .struct_ptr, .type_name = n };
             }
-            return metaForTypeName(n, ifaces);
+            // JOG-002.42: ifaces/structs maps are keyed by leaf (flattened
+            // import merge); contexts already strip via typeExprName. Without
+            // this, an imported iface param lowers as struct_ptr "pkg.Name"
+            // and method calls die UnknownName.
+            return metaForTypeName(typeNameLeaf(n), ifaces);
         },
         .named_app => |na| {
             const mangled = try mangleNamedApp(a, na.name, na.args);
@@ -7222,16 +7226,24 @@ fn maybeCoerceArg(ctx: *Ctx, slot: u32, arg: *ast.Expr, want_ty: ?*ast.TypeExpr)
         want_meta.kind == .iface_ptr or
         (want_meta.kind == .opt_ptr and want_meta.type_name.len > 0 and ctx.ifaces.contains(want_meta.type_name));
     if (!want_iface or want_meta.type_name.len == 0) return slot;
+    // JOG-002.40: `&x` contributes the VALUE of x (mirrors lowerCtxValue,
+    // JOG-002.13). For a pointer local, lowerExpr(&x) is the address OF the
+    // slot; coerceToIface would store it as the data word (**T garbage).
+    // Gated on iface params so `&x` into plain *T keeps address semantics.
+    var data_slot = slot;
+    if (arg.* == .unary and arg.unary.op == .addr) {
+        data_slot = try lowerExpr(ctx, arg.unary.expr);
+    }
     // Already an iface/opt-iface value of the right type — pass through.
     if (inferMetaFromExpr(ctx, arg)) |am| {
         if ((am.kind == .iface_ptr or am.kind == .opt_ptr) and std.mem.eql(u8, am.type_name, want_meta.type_name))
-            return slot;
+            return data_slot;
     }
     // A `null` optional arg stays null — coercing 0 into a fat pair breaks null.
     if (arg.* == .null_lit) return slot;
     const concrete = concreteTypeForIfaceCoerce(ctx, arg);
-    if (concrete.len == 0 or std.mem.eql(u8, concrete, want_meta.type_name)) return slot;
-    return try coerceToIface(ctx, slot, concrete, want_meta.type_name);
+    if (concrete.len == 0 or std.mem.eql(u8, concrete, want_meta.type_name)) return data_slot;
+    return try coerceToIface(ctx, data_slot, concrete, want_meta.type_name);
 }
 
 fn ensureTypeInfo(ctx: *Ctx, type_name: []const u8) LowerError!u32 {
