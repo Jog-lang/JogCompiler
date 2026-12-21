@@ -68,11 +68,12 @@ actual fn environ(): list.List<str> {
         if envp == null {
             return xs
         }
+        // Typed walk: entries is *(*const c.char?) — index by element stride,
+        // not manual *u8 + i*8 byte arithmetic (JOG-002.32).
+        val entries = envp!!
         var i: usize = 0
         for {
-            // envp is *(*const char?)? — walk as an array of optional C string pointers.
-            val entry_slot = ((envp!! as *u8) + (i * 8)) as *(*const c.char?)
-            val entry = entry_slot[0]
+            val entry = entries[i]
             if entry == null {
                 break
             }
