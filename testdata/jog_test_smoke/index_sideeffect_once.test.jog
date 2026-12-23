@@ -1,0 +1,96 @@
+import std.testing
+
+// JOG-002.47: an index expression with side effects must evaluate exactly once
+// per access. Before the fix, maybeBoundsCheck and lowerIndexAddr each lowered
+// the index AST, so `arr[f()]` ran `f()` twice: via iface-coerced `&x` args
+// (which force the value-read path) and via iface-typed var-init (which re-
+// lowered the `&` inner in maybeCoerceArg). Every index call site shares one
+// lowered slot now, and var-init routes through lowerCallArg like call args.
+// Names prefixed O47 to avoid clashing with the JOG-002.40 smoke sibling.
+
+interface I47Greeter {
+    fn greet(): i64
+}
+
+struct I47Widget {
+    a: i64
+    b: i64
+}
+
+fn *I47Widget.greet(): i64 {
+    return self.a + self.b
+}
+
+fn i47Take(g: I47Greeter): i64 {
+    return g.greet()
+}
+
+fn i47TakePtr(p: *I47Widget): i64 {
+    return p.a
+}
+
+var i47Calls: i64 = 0
+
+fn i47BumpIdx(): usize {
+    i47Calls += 1
+    return 0
+}
+
+fn i47Fresh(): [2]I47Widget {
+    var arr: [2]I47Widget
+    arr[0] = I47Widget(a: 40, b: 2)
+    arr[1] = I47Widget(a: 1, b: 1)
+    return arr
+}
+
+@test
+fn bareReadEvalsOnce() with (t: testing.Testing) {
+    val arr = i47Fresh()
+    i47Calls = 0
+    val x = arr[i47BumpIdx()]
+    t.expect(x.a == 40)
+    t.expect(i47Calls == 1)
+}
+
+@test
+fn ifaceArgEvalsOnce() with (t: testing.Testing) {
+    val arr = i47Fresh()
+    i47Calls = 0
+    t.expect(i47Take(&arr[i47BumpIdx()]) == 42)
+    t.expect(i47Calls == 1)
+}
+
+@test
+fn ptrArgEvalsOnce() with (t: testing.Testing) {
+    val arr = i47Fresh()
+    i47Calls = 0
+    t.expect(i47TakePtr(&arr[i47BumpIdx()]) == 40)
+    t.expect(i47Calls == 1)
+}
+
+@test
+fn indexWriteEvalsOnce() with (t: testing.Testing) {
+    var arr = i47Fresh()
+    i47Calls = 0
+    arr[i47BumpIdx()] = I47Widget(a: 7, b: 8)
+    t.expect(i47Calls == 1)
+    t.expect(arr[0].a == 7)
+}
+
+@test
+fn fieldIndexWriteEvalsOnce() with (t: testing.Testing) {
+    var arr = i47Fresh()
+    i47Calls = 0
+    arr[i47BumpIdx()].a = 9
+    t.expect(i47Calls == 1)
+    t.expect(arr[0].a == 9)
+}
+
+@test
+fn ifaceVarInitEvalsOnce() with (t: testing.Testing) {
+    var arr = i47Fresh()
+    i47Calls = 0
+    val g: I47Greeter = &arr[i47BumpIdx()]
+    t.expect(i47Calls == 1)
+    t.expect(g.greet() == 42)
+}
