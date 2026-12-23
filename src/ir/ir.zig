@@ -2800,8 +2800,9 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                 // Desugar `x += rhs` → `x = x + rhs` (and field/index forms).
                 const cur = blk: {
                     if (as.index) |ix| {
-                        const addr = try lowerIndexAddr(ctx, ix.base, ix.index);
-                        try maybeBoundsCheck(ctx, ix.base, ix.index); // JOG-002.36: guard the READ (mirror 2798/2855)
+                        const idx = try lowerExpr(ctx, ix.index);
+                        const addr = try lowerIndexAddr(ctx, ix.base, idx);
+                        try maybeBoundsCheck(ctx, ix.base, idx); // JOG-002.36: guard the READ (mirror 2798/2855)
                         const d = try ctx.fresh();
                         if (indexLoadStoreWidth(ctx, ix.base) == 1) {
                             try ctx.emit(.{ .op = .load8, .dst = d, .src0 = addr });
@@ -2815,8 +2816,9 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                             // store (JOG-002.28) — read from element storage, not a
                             // fresh ret_alloc header copy.
                             const ix = fa.base.index;
-                            try maybeBoundsCheck(ctx, ix.base, ix.index);
-                            break :elem_addr try lowerIndexAddr(ctx, ix.base, ix.index);
+                            const idx = try lowerExpr(ctx, ix.index);
+                            try maybeBoundsCheck(ctx, ix.base, idx);
+                            break :elem_addr try lowerIndexAddr(ctx, ix.base, idx);
                         } else try lowerExpr(ctx, fa.base);
                         const off = try fieldOffset(ctx, fa.base, fa.name);
                         const addr = try ctx.fresh();
@@ -2871,8 +2873,9 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                 v = d;
             }
             if (as.index) |ix| {
-                const addr = try lowerIndexAddr(ctx, ix.base, ix.index);
-                try maybeBoundsCheck(ctx, ix.base, ix.index);
+                const idx = try lowerExpr(ctx, ix.index);
+                const addr = try lowerIndexAddr(ctx, ix.base, idx);
+                try maybeBoundsCheck(ctx, ix.base, idx);
                 if (indexElemBytes(ctx, ix.base)) |nbytes| {
                     // `v` is a pointer to a multi-word value — copy into the slot.
                     try emitWordCopy(ctx, addr, v, nbytes);
@@ -2891,8 +2894,9 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                     // fresh ret_alloc header copy — a field store to that temp
                     // is discarded.
                     const ix = fa.base.index;
-                    try maybeBoundsCheck(ctx, ix.base, ix.index);
-                    break :blk try lowerIndexAddr(ctx, ix.base, ix.index);
+                    const idx = try lowerExpr(ctx, ix.index);
+                    try maybeBoundsCheck(ctx, ix.base, idx);
+                    break :blk try lowerIndexAddr(ctx, ix.base, idx);
                 } else try lowerExpr(ctx, fa.base);
                 const off = try fieldOffset(ctx, fa.base, fa.name);
                 const addr = try ctx.fresh();
@@ -3665,7 +3669,7 @@ fn indexStride(ctx: *Ctx, base_expr: *ast.Expr) u32 {
     return 8;
 }
 
-fn lowerIndexAddr(ctx: *Ctx, base_expr: *ast.Expr, index_expr: *ast.Expr) LowerError!u32 {
+fn lowerIndexAddr(ctx: *Ctx, base_expr: *ast.Expr, index_slot: u32) LowerError!u32 {
     // JOG-002.20: fixed-array struct/object fields are INLINE C storage — the
     // element base IS the field address, indexed upward at elem stride. The
     // generic meta path would take a stored pointer (or a wide-field header
@@ -3680,7 +3684,6 @@ fn lowerIndexAddr(ctx: *Ctx, base_expr: *ast.Expr, index_expr: *ast.Expr) LowerE
             const ftn = try fieldStructName(ctx, ff.base);
             const hit = findFieldInStruct(ctx, ftn, ff.name) orelse return error.UnknownName;
             const es = arrayElemBytes(ctx, hit.ty.array.elem);
-            const idx = try lowerExpr(ctx, index_expr);
             const field_addr = try ctx.fresh();
             const off_s = try ctx.fresh();
             try ctx.emit(.{ .op = .iconst, .dst = off_s, .aux = coff });
@@ -3688,7 +3691,7 @@ fn lowerIndexAddr(ctx: *Ctx, base_expr: *ast.Expr, index_expr: *ast.Expr) LowerE
             const scale = try ctx.fresh();
             try ctx.emit(.{ .op = .iconst, .dst = scale, .aux = es });
             const off = try ctx.fresh();
-            try ctx.emit(.{ .op = .mul, .dst = off, .src0 = idx, .src1 = scale });
+            try ctx.emit(.{ .op = .mul, .dst = off, .src0 = index_slot, .src1 = scale });
             const addr = try ctx.fresh();
             try ctx.emit(.{ .op = .add, .dst = addr, .src0 = field_addr, .src1 = off });
             return addr;
@@ -3696,7 +3699,6 @@ fn lowerIndexAddr(ctx: *Ctx, base_expr: *ast.Expr, index_expr: *ast.Expr) LowerE
     }
     // Stack pack buffers: base - i*8. Heap fixed arrays (array_len > 0) and
     // raw ptr / slice `.ptr`: base + i*stride (JOG-002.37).
-    const idx = try lowerExpr(ctx, index_expr);
     const stride = indexStride(ctx, base_expr);
     // `xs[i]` on a `{ptr,len}` slice header must index through `.ptr`, not the header.
     var data_base: u32 = undefined;
@@ -3720,7 +3722,7 @@ fn lowerIndexAddr(ctx: *Ctx, base_expr: *ast.Expr, index_expr: *ast.Expr) LowerE
     const scale = try ctx.fresh();
     try ctx.emit(.{ .op = .iconst, .dst = scale, .aux = stride });
     const off = try ctx.fresh();
-    try ctx.emit(.{ .op = .mul, .dst = off, .src0 = idx, .src1 = scale });
+    try ctx.emit(.{ .op = .mul, .dst = off, .src0 = index_slot, .src1 = scale });
     const addr = try ctx.fresh();
     if (upward) {
         try ctx.emit(.{ .op = .add, .dst = addr, .src0 = data_base, .src1 = off });
@@ -3874,7 +3876,7 @@ fn lowerSliceAccess(ctx: *Ctx, sl: ast.SliceAccess) LowerError!u32 {
     return hdr;
 }
 
-fn maybeBoundsCheck(ctx: *Ctx, base_expr: *ast.Expr, index_expr: *ast.Expr) LowerError!void {
+fn maybeBoundsCheck(ctx: *Ctx, base_expr: *ast.Expr, index_slot: u32) LowerError!void {
     var len: ?u64 = null;
     if (base_expr.* == .ident) {
         if (ctx.meta.get(base_expr.ident)) |m| {
@@ -3882,11 +3884,10 @@ fn maybeBoundsCheck(ctx: *Ctx, base_expr: *ast.Expr, index_expr: *ast.Expr) Lowe
         }
     }
     const n = len orelse return;
-    const idx = try lowerExpr(ctx, index_expr);
     const lim = try ctx.fresh();
     try ctx.emit(.{ .op = .iconst, .dst = lim, .aux = @intCast(n) });
     const cmp = try ctx.fresh();
-    try ctx.emit(.{ .op = .lt, .dst = cmp, .src0 = idx, .src1 = lim });
+    try ctx.emit(.{ .op = .lt, .dst = cmp, .src0 = index_slot, .src1 = lim });
     const jz_i = ctx.insts.items.len;
     try ctx.emit(.{ .op = .jz, .src0 = cmp, .aux = 0 });
     const jmp_ok = ctx.insts.items.len;
@@ -4664,7 +4665,7 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                         std.debug.print("lower UnknownName addr: {s}\n", .{name});
                         return error.UnknownName;
                     },
-                    .index => |ix| return try lowerIndexAddr(ctx, ix.base, ix.index),
+                    .index => |ix| return try lowerIndexAddr(ctx, ix.base, try lowerExpr(ctx, ix.index)),
                     .field => |f| {
                         const base = try lowerExpr(ctx, f.base);
                         const off = try fieldOffset(ctx, f.base, f.name);
@@ -4727,8 +4728,9 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             return v;
         },
         .index => |ix| {
-            try maybeBoundsCheck(ctx, ix.base, ix.index);
-            const addr = try lowerIndexAddr(ctx, ix.base, ix.index);
+            const idx = try lowerExpr(ctx, ix.index);
+            try maybeBoundsCheck(ctx, ix.base, idx);
+            const addr = try lowerIndexAddr(ctx, ix.base, idx);
             // Struct / str / bytes elements are multi-word — copy into a fresh header.
             if (indexElemBytes(ctx, ix.base)) |nbytes| {
                 const sz = try ctx.fresh();
@@ -7137,8 +7139,9 @@ fn lowerFnCall(ctx: *Ctx, fi: FnInfo, args: []*ast.Expr, with_args: []*ast.Expr,
         if (fixed + arity > max_call_args) return error.TooManyArgs;
         var i: usize = 0;
         while (i < fixed) : (i += 1) {
-            const raw = try lowerExpr(ctx, expanded[i]);
-            arg_slots[arity] = try maybeCoerceArg(ctx, raw, expanded[i], if (i < fi.params.len) fi.params[i].ty else null);
+            const want_ty = if (i < fi.params.len) fi.params[i].ty else null;
+            const lowered = try lowerCallArg(ctx, expanded[i], want_ty);
+            arg_slots[arity] = try maybeCoerceArg(ctx, lowered.slot, lowered.expr, want_ty);
             arity += 1;
         }
         const pack_elems = expanded[fixed..];
@@ -7151,8 +7154,9 @@ fn lowerFnCall(ctx: *Ctx, fi: FnInfo, args: []*ast.Expr, with_args: []*ast.Expr,
     } else {
         if (expanded.len + arity > max_call_args) return error.TooManyArgs;
         for (expanded, 0..) |arg, ai| {
-            const raw = try lowerExpr(ctx, arg);
-            arg_slots[arity] = try maybeCoerceArg(ctx, raw, arg, if (ai < fi.params.len) fi.params[ai].ty else null);
+            const want_ty = if (ai < fi.params.len) fi.params[ai].ty else null;
+            const lowered = try lowerCallArg(ctx, arg, want_ty);
+            arg_slots[arity] = try maybeCoerceArg(ctx, lowered.slot, lowered.expr, want_ty);
             arity += 1;
         }
     }
@@ -7205,6 +7209,23 @@ fn concreteTypeForIfaceCoerce(ctx: *Ctx, e: *ast.Expr) []const u8 {
         return inferTypeNameFromExpr(ctx, e.unary.expr) orelse "";
     }
     return inferTypeNameFromExpr(ctx, e) orelse "";
+}
+
+/// Lower a call argument bound to an iface param. `&x` contributes x's VALUE
+/// (JOG-002.40), so the inner expression is lowered once and handed to
+/// maybeCoerceArg as the arg AST — it must not re-lower the inner, or a
+/// side-effecting index like `&arr[f()]` runs `f()` twice (JOG-002.47).
+/// Plain `*T` params keep full-address semantics.
+fn lowerCallArg(ctx: *Ctx, arg: *ast.Expr, want_ty: ?*ast.TypeExpr) LowerError!struct { slot: u32, expr: *ast.Expr } {
+    if (arg.* == .unary and arg.unary.op == .addr) {
+        const want = want_ty orelse return .{ .slot = try lowerExpr(ctx, arg), .expr = arg };
+        const want_meta = metaForTypeExpr(ctx.a, want, ctx.structs, ctx.ifaces) catch return .{ .slot = try lowerExpr(ctx, arg), .expr = arg };
+        const want_iface =
+            want_meta.kind == .iface_ptr or
+            (want_meta.kind == .opt_ptr and want_meta.type_name.len > 0 and ctx.ifaces.contains(want_meta.type_name));
+        if (want_iface) return .{ .slot = try lowerExpr(ctx, arg.unary.expr), .expr = arg.unary.expr };
+    }
+    return .{ .slot = try lowerExpr(ctx, arg), .expr = arg };
 }
 
 /// Context/arg value for iface coercion. `&x` contributes the VALUE of `x`
