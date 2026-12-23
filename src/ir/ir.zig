@@ -2708,7 +2708,11 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                 return;
             }
             if (vd.init) |init| {
-                var v = try lowerExpr(ctx, init);
+                // JOG-002.47: &x into an iface-typed var lower once (routes the
+                // init through the same unwrap as call args; maybeCoerceArg must
+                // not re-lower a side-effecting inner like &arr[f()]).
+                const lowered = try lowerCallArg(ctx, init, vd.ty);
+                var v = lowered.slot;
                 if (vd.ty == null) {
                     if (ctx.meta.get(slotNameOf(ctx, v))) |m| sm = m;
                     // struct lit / alloc leave meta on temp — copy from init kind via peek
@@ -2722,7 +2726,7 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                     (sm.kind == .iface_ptr or
                         (sm.kind == .opt_ptr and ctx.ifaces.contains(sm.type_name))))
                 {
-                    v = try maybeCoerceArg(ctx, v, init, vd.ty);
+                    v = try maybeCoerceArg(ctx, lowered.slot, lowered.expr, vd.ty);
                 }
                 // `var p: *Box = null` is a machine-word pointer. Do not treat it like a
                 // durable `Box` header (that path memcpy's from the initializer address —
