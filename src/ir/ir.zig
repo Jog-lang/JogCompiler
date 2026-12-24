@@ -165,6 +165,12 @@ pub const Global = struct {
     is_struct_value: bool = false,
     /// Package `var x: *byte` (or `*u8`) — index with stride 1 / upward addr like locals.
     is_raw_byte_ptr: bool = false,
+    /// Package `var g: [N]T` — inline multi-slot static storage like struct-value
+    /// globals; bare name is `gaddr` and element addressing is upward at elem stride.
+    is_array_value: bool = false,
+    /// Elem stride in bytes + compile-time length for `.is_array_value` globals.
+    array_elem_size: u32 = 8,
+    array_len: u64 = 0,
     /// Package `var x: SomeIface` — one-word ptr-to-fat; recover `iface_ptr` meta at use sites.
     iface_type_name: []const u8 = "",
     /// Declared type leaf name when known (`Malloc`, `i64`, …) for `&global` iface coerce.
@@ -632,6 +638,9 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
                 var is_float = false;
                 var is_raw_byte_ptr = false;
                 var is_struct_value = false;
+                var is_array_value = false;
+                var array_elem_size: u32 = 8;
+                var array_len: u64 = 0;
                 var nquads: u32 = 1;
                 var iface_type_name: []const u8 = "";
                 var type_name: []const u8 = "";
@@ -669,6 +678,17 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
                     if (sm.kind == .iface_ptr and sm.type_name.len > 0) {
                         iface_type_name = try a.dupe(u8, sm.type_name);
                     }
+                    // Package `var g: [N]T` — inline static storage (JOG-002.49).
+                    if (sm.kind == .array_ptr and sm.array_len > 0) {
+                        is_array_value = true;
+                        type_name = try a.dupe(u8, sm.type_name);
+                        array_elem_size = sm.elem_size;
+                        array_len = sm.array_len;
+                        // Round up to 8-byte slots; at least one word of storage.
+                        const bytes = sm.array_len * sm.elem_size;
+                        nquads = @intCast((bytes + 7) / 8);
+                        if (nquads == 0) nquads = 1;
+                    }
                     // Value struct / slice header: multi-slot static storage (like `object`).
                     if (sm.kind == .struct_ptr and sm.type_name.len > 0) {
                         const leaf = typeNameLeaf(sm.type_name);
@@ -701,6 +721,9 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
                         .nquads = nquads,
                         .is_struct_value = is_struct_value,
                         .is_raw_byte_ptr = is_raw_byte_ptr,
+                        .is_array_value = is_array_value,
+                        .array_elem_size = array_elem_size,
+                        .array_len = array_len,
                         .iface_type_name = iface_type_name,
                         .type_name = type_name,
                         .thread_local = gd.thread_local,
@@ -2800,13 +2823,36 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
         },
         .assign => |as| {
             var v = try lowerExpr(ctx, as.value);
+            // JOG-002.51: a compound target `xs[f()] += v` / `arr[f()].a += v`
+            // must lower the index expression exactly once — the read block and
+            // the store dispatch used to lower it again (side effects ran twice,
+            // and the recorded+second index could drift apart). Reading the old
+            // value stays in the read block; store reuses the hoisted slot.
+            var tgt_addr: ?u32 = null;
+            if (as.compound != null) {
+                if (as.index) |ix| {
+                    const idx = try lowerExpr(ctx, ix.index);
+                    tgt_addr = try lowerIndexAddr(ctx, ix.base, idx);
+                    try maybeBoundsCheck(ctx, ix.base, idx); // guard once for read+store
+                } else if (as.field) |fa| {
+                    if (fa.base.* == .index) {
+                        const ix = fa.base.index;
+                        const idx = try lowerExpr(ctx, ix.index);
+                        tgt_addr = try lowerIndexAddr(ctx, ix.base, idx);
+                        try maybeBoundsCheck(ctx, ix.base, idx);
+                    }
+                }
+            }
             if (as.compound) |op| {
                 // Desugar `x += rhs` → `x = x + rhs` (and field/index forms).
                 const cur = blk: {
                     if (as.index) |ix| {
-                        const idx = try lowerExpr(ctx, ix.index);
-                        const addr = try lowerIndexAddr(ctx, ix.base, idx);
-                        try maybeBoundsCheck(ctx, ix.base, idx); // JOG-002.36: guard the READ (mirror 2798/2855)
+                        const addr = tgt_addr orelse blk2: {
+                            const idx = try lowerExpr(ctx, ix.index);
+                            const a = try lowerIndexAddr(ctx, ix.base, idx);
+                            try maybeBoundsCheck(ctx, ix.base, idx);
+                            break :blk2 a;
+                        };
                         const d = try ctx.fresh();
                         if (indexLoadStoreWidth(ctx, ix.base) == 1) {
                             try ctx.emit(.{ .op = .load8, .dst = d, .src0 = addr });
@@ -2819,10 +2865,12 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                             // JOG-002.33: same element-storage rule as the plain
                             // store (JOG-002.28) — read from element storage, not a
                             // fresh ret_alloc header copy.
-                            const ix = fa.base.index;
-                            const idx = try lowerExpr(ctx, ix.index);
-                            try maybeBoundsCheck(ctx, ix.base, idx);
-                            break :elem_addr try lowerIndexAddr(ctx, ix.base, idx);
+                            break :elem_addr tgt_addr orelse blk2: {
+                                const ix = fa.base.index;
+                                const idx = try lowerExpr(ctx, ix.index);
+                                try maybeBoundsCheck(ctx, ix.base, idx);
+                                break :blk2 try lowerIndexAddr(ctx, ix.base, idx);
+                            };
                         } else try lowerExpr(ctx, fa.base);
                         const off = try fieldOffset(ctx, fa.base, fa.name);
                         const addr = try ctx.fresh();
@@ -2877,9 +2925,12 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                 v = d;
             }
             if (as.index) |ix| {
-                const idx = try lowerExpr(ctx, ix.index);
-                const addr = try lowerIndexAddr(ctx, ix.base, idx);
-                try maybeBoundsCheck(ctx, ix.base, idx);
+                const addr = tgt_addr orelse blk2: {
+                    const idx = try lowerExpr(ctx, ix.index);
+                    const a = try lowerIndexAddr(ctx, ix.base, idx);
+                    try maybeBoundsCheck(ctx, ix.base, idx);
+                    break :blk2 a;
+                };
                 if (indexElemBytes(ctx, ix.base)) |nbytes| {
                     // `v` is a pointer to a multi-word value — copy into the slot.
                     try emitWordCopy(ctx, addr, v, nbytes);
@@ -2897,10 +2948,12 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                     // storage. lowerExpr on a wide/one-word element returns a
                     // fresh ret_alloc header copy — a field store to that temp
                     // is discarded.
-                    const ix = fa.base.index;
-                    const idx = try lowerExpr(ctx, ix.index);
-                    try maybeBoundsCheck(ctx, ix.base, idx);
-                    break :blk try lowerIndexAddr(ctx, ix.base, idx);
+                    break :blk tgt_addr orelse blk2: {
+                        const ix = fa.base.index;
+                        const idx = try lowerExpr(ctx, ix.index);
+                        try maybeBoundsCheck(ctx, ix.base, idx);
+                        break :blk2 try lowerIndexAddr(ctx, ix.base, idx);
+                    };
                 } else try lowerExpr(ctx, fa.base);
                 const off = try fieldOffset(ctx, fa.base, fa.name);
                 const addr = try ctx.fresh();
@@ -3174,6 +3227,9 @@ fn inferMetaFromExpr(ctx: *Ctx, e: *ast.Expr) ?SlotMeta {
                         return .{ .kind = .raw_ptr, .type_name = "byte", .elem_size = 1 };
                     if (ctx.globals[gi].iface_type_name.len > 0)
                         return .{ .kind = .iface_ptr, .type_name = ctx.globals[gi].iface_type_name };
+                    // Package `var g: [N]T` — synth the array meta (JOG-002.49).
+                    if (ctx.globals[gi].is_array_value and ctx.globals[gi].array_len > 0)
+                        return .{ .kind = .array_ptr, .type_name = ctx.globals[gi].type_name, .array_len = ctx.globals[gi].array_len, .elem_size = ctx.globals[gi].array_elem_size };
                     // Package `var g: Struct` — value aggregate (addressable multi-slot).
                     if (ctx.globals[gi].is_struct_value and ctx.globals[gi].type_name.len > 0)
                         return .{ .kind = .struct_ptr, .type_name = ctx.globals[gi].type_name };
@@ -3510,8 +3566,20 @@ fn indexBaseMeta(ctx: *Ctx, base_expr: *ast.Expr) ?SlotMeta {
         if (ctx.meta.get(name)) |m| return m;
         // Package `var x: *byte` — type lives on Global, not local ctx.meta.
         if (ctx.global_map.get(name)) |gi| {
-            if (gi < ctx.globals.len and ctx.globals[gi].is_raw_byte_ptr) {
-                return .{ .kind = .raw_ptr, .type_name = "byte", .elem_size = 1 };
+            if (gi < ctx.globals.len) {
+                if (ctx.globals[gi].is_raw_byte_ptr) {
+                    return .{ .kind = .raw_ptr, .type_name = "byte", .elem_size = 1 };
+                }
+                // Package `var g: [N]T` — synth the array meta so indexing is
+                // upward at elem stride with a live length guard (JOG-002.49).
+                if (ctx.globals[gi].is_array_value and ctx.globals[gi].array_len > 0) {
+                    return .{
+                        .kind = .array_ptr,
+                        .type_name = ctx.globals[gi].type_name,
+                        .array_len = ctx.globals[gi].array_len,
+                        .elem_size = ctx.globals[gi].array_elem_size,
+                    };
+                }
             }
         }
     }
@@ -3885,6 +3953,13 @@ fn maybeBoundsCheck(ctx: *Ctx, base_expr: *ast.Expr, index_slot: u32) LowerError
     if (base_expr.* == .ident) {
         if (ctx.meta.get(base_expr.ident)) |m| {
             if (m.kind == .array_ptr and m.array_len > 0) len = m.array_len;
+        }
+        // Package `var g: [N]T` — global storage carries its own length (JOG-002.49).
+        if (len == null) {
+            if (ctx.global_map.get(base_expr.ident)) |gi| {
+                if (gi < ctx.globals.len and ctx.globals[gi].is_array_value and ctx.globals[gi].array_len > 0)
+                    len = ctx.globals[gi].array_len;
+            }
         }
     }
     const n = len orelse return;
@@ -4412,8 +4487,8 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             }
             if (ctx.global_map.get(name)) |gi| {
                 const d = try ctx.fresh();
-                // Value struct package var: same as object — address of multi-slot storage.
-                if (gi < ctx.globals.len and ctx.globals[gi].is_struct_value) {
+                // Value struct / fixed-array package var: address of multi-slot storage.
+                if (gi < ctx.globals.len and (ctx.globals[gi].is_struct_value or ctx.globals[gi].is_array_value)) {
                     try ctx.emit(.{ .op = .gaddr, .dst = d, .aux = @intCast(gi) });
                 } else {
                     try ctx.emit(.{ .op = .gload, .dst = d, .aux = @intCast(gi) });
