@@ -851,6 +851,9 @@ fn checkStmt(
                     }
                 }
                 const it = try checkExpr(a, types, fns, structs, methods, scope, init, diags);
+                if (isJoinValueUse(init)) {
+                    try emitDiag(a, diags, init, vd.line, vd.col, "task.join() has no value; use it as a statement (valued join deferred)");
+                }
                 if (ty) |t| {
                     if (!canAssign(it, t)) {
                         try emitDiag(a, diags, init, vd.line, vd.col, try std.fmt.allocPrint(a, "cannot assign {s} to {s}", .{ it.name, t.name }));
@@ -905,6 +908,10 @@ fn checkStmt(
                     return;
                 };
                 const rt = try checkExpr(a, types, fns, structs, methods, scope, as.value, diags);
+                if (isJoinValueUse(as.value)) {
+                    try emitDiag(a, diags, as.value, 1, 1, "task.join() has no value; use it as a statement (valued join deferred)");
+                    return;
+                }
                 if (!canAssign(rt, v.ty)) {
                     try emitDiag(a, diags, as.value, 1, 1, "assignment type mismatch");
                 }
@@ -912,7 +919,12 @@ fn checkStmt(
         },
         .expr => |e| _ = try checkExpr(a, types, fns, structs, methods, scope, e, diags),
         .return_stmt => |re| {
-            if (re) |e| _ = try checkExpr(a, types, fns, structs, methods, scope, e, diags);
+            if (re) |e| {
+                if (isJoinValueUse(e)) {
+                    try emitDiag(a, diags, e, 1, 1, "task.join() has no value; use it as a statement (valued join deferred)");
+                }
+                _ = try checkExpr(a, types, fns, structs, methods, scope, e, diags);
+            }
         },
         .if_stmt => |ifs| {
             _ = try checkExpr(a, types, fns, structs, methods, scope, ifs.cond, diags);
@@ -951,6 +963,15 @@ fn nullCheckIdent(e: *ast.Expr) ?[]const u8 {
     if (b.left.* == .ident and b.right.* == .null_lit) return b.left.ident;
     if (b.right.* == .ident and b.left.* == .null_lit) return b.right.ident;
     return null;
+}
+
+/// A `task.join()` call result has no value yet (JOG-002.56; valued join is
+/// tracked separately as JOG-002.62) — only statement use is legal.
+fn isJoinValueUse(e: *ast.Expr) bool {
+    if (e.* != .call) return false;
+    const c = &e.call;
+    if (c.callee.* != .field) return false;
+    return std.mem.eql(u8, c.callee.field.name, "join");
 }
 
 fn lookupVar(scope: *Scope, name: []const u8) ?VarInfo {

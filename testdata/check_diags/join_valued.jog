@@ -1,0 +1,22 @@
+// JOG-002.56: a `task.join()` call result has no value yet. Assigning it,
+// binding it to a var, or returning it must be diagnosed at check (valued
+// join is deferred — JOG-002.62); only statement use (`task.join()` alone)
+// is legal and still waits.
+
+struct Task {}
+
+fn assign() {
+    var t: Task
+    var v: i64 = 0
+    v = t.join()
+}
+
+fn init() {
+    var t: Task
+    val v = t.join()
+}
+
+fn ret(): i64 {
+    var t: Task
+    return t.join()
+}

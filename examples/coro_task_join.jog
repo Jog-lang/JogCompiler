@@ -1,23 +1,29 @@
-// JOG-242: Task.join from go { } / go expr.
+// JOG-242: Task.join as a statement — go { } tasks written by address take
+// effect before join() returns (the valued result of join is deferred,
+// JOG-002.56 / JOG-002.62; only statement use is legal today).
 // Expected: 42
-
-fn answer(): i64 {
-    return 40 + 2
-}
 
 fn main() {
     dispatcher_single()
+    var got: i64 = 0
+    var got2: i64 = 0
     scope {
         val t = go {
-            return 40 + 2
+            yield()
+            got = 40
+            yield()
+            got = got + 2
         }
-        val v = t.join()
-        val t2 = go answer()
-        val v2 = t2.join()
-        if v == 42 && v2 == 42 {
-            print("42\n")
-        } else {
-            print("bad\n")
+        val t2 = go {
+            yield()
+            got2 = got2 + 42
         }
+        t.join()
+        t2.join()
+    }
+    if got == 42 && got2 == 42 {
+        print("42\n")
+    } else {
+        print("bad\n")
     }
 }
