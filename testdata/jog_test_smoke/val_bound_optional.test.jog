@@ -1,0 +1,52 @@
+import std.error
+import std.testing
+
+// JOG-002.57: `!!` on val-bound `*T?`/`error?` CALL RESULTS. The Friction
+// (2026-12-21) reported "!! requires an optional type, got 'ptr'/'error'"
+// when the receiver was bound from a call instead of a field. JOG-002.04
+// (a7cee29) fixed the err!!.message() check/build path; these pin the
+// call-result bindings that used to be typed as bare ptr/error.
+// Names prefixed O57 to avoid clashing with sibling smoke fixtures.
+
+struct O57Box {
+    inner: *NotFound?
+}
+
+// Bare std.error sentinel through a `*T?` signature (exact Friction spelling).
+fn o57Single(): *NotFound? {
+    return error.ErrNotFound
+}
+
+fn o57BoxGet(b: O57Box): *NotFound? {
+    return b.inner
+}
+
+@test
+fn o57ValBindDeclared() with (t: testing.Testing) {
+    val e = o57Single()
+    val m = e!!.message()
+    t.expectEq(m, "not found")
+}
+
+@test
+fn o57ValBindMethodResult() with (t: testing.Testing) {
+    val n = error.ErrNotFound
+    val b = O57Box(inner: n)
+    val e = o57BoxGet(b)
+    val m = e!!.message()
+    t.expectEq(m, "not found")
+}
+
+@test
+fn o57VarBindAnnotated() with (t: testing.Testing) {
+    var e: *NotFound? = o57Single()
+    val m = e!!.message()
+    t.expectEq(m, "not found")
+    e = error.ErrNotFound
+    t.expectEq(e!!.message(), "not found")
+}
+
+@test
+fn o57DirectUnwrapCall() with (t: testing.Testing) {
+    t.expectEq(o57Single()!!.message(), "not found")
+}

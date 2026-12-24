@@ -89,3 +89,40 @@ fn compoundFieldOobPanics() with (t: testing.Testing) {
 fn compoundIndexOobPanics() with (t: testing.Testing) {
     t.expectPanic(() -> { oob_compound_index_touch() })
 }
+
+// JOG-002.54: compound assignment with a lambda-derived RHS. `sum += double(5)`
+// used to fail `assignment type mismatch` because `.call` typed a lambda-bound
+// var call as void (the `.call` ident branch only knew `fns`/methods), so the
+// compound RHS was void vs i64. Also via a val (`val r = double(5); sum += r`).
+
+@test
+fn compoundLambdaRhs() with (t: testing.Testing) {
+    val double = (x: i64) -> { x * 2 }
+    var sum: i64 = 0
+    sum += double(5)
+    if sum != 10 {
+        t.fail("lambda-RHS compound: wrong value\n")
+    }
+}
+
+@test
+fn compoundLambdaValBound() with (t: testing.Testing) {
+    val double = (x: i64) -> { x * 2 }
+    val r = double(5)
+    var sum: i64 = 0
+    sum += r
+    if sum != 10 {
+        t.fail("lambda val-bound RHS compound: wrong value\n")
+    }
+}
+
+@test
+fn compoundLambdaPlainForm() with (t: testing.Testing) {
+    // The Friction workaround stays working.
+    val double = (x: i64) -> { x * 2 }
+    var sum: i64 = 0
+    sum = sum + double(5)
+    if sum != 10 {
+        t.fail("lambda plain-form assign regressed\n")
+    }
+}

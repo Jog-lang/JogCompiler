@@ -44,6 +44,8 @@ pub const TypeInfo = struct {
     tuple_elems: []*TypeInfo = &.{},
     /// Backing decl when `kind == .enum_ty` (payloads / comparability).
     enum_decl: ?*ast.EnumDecl = null,
+    /// Return type of a lambda/fn value (`kind == .iface_fn`) for call typing.
+    fn_ret: ?*TypeInfo = null,
 };
 
 pub const Diagnostic = struct {
@@ -1323,6 +1325,16 @@ fn checkExpr(
                     if (fd.ret) |r| return try resolveTypeExpr(a, types, r, diags);
                     return try voidType(a);
                 }
+                if (lookupVar(scope, c.callee.ident)) |v| {
+                    // Lambda/fn-value callee (`val f = (x) -> …; f(5)`): the call
+                    // result is the lambda's return type, not void (JOG-002.54).
+                    if (v.ty.kind == .iface_fn) {
+                        for (c.args) |arg| _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
+                        for (c.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
+                        if (v.ty.fn_ret) |r| return r;
+                        return try voidType(a);
+                    }
+                }
             }
             if (c.callee.* == .field) {
                 // `pkg.fn(...)` after import — flattened merge; base is alias, not a value.
@@ -1905,14 +1917,21 @@ fn checkLambda(
         try child.vars.put(a, p.name, .{ .ty = ty, .mutable = false });
     }
 
+    var body_ty: ?*TypeInfo = null;
     if (lam.expr_body) |eb| {
-        _ = try checkExpr(a, types, fns, structs, methods, &child, eb, diags);
+        body_ty = try checkExpr(a, types, fns, structs, methods, &child, eb, diags);
     } else if (lam.block) |b| {
-        try checkBlock(a, types, fns, structs, methods, b, diags, &child);
+        body_ty = try checkBlockValue(a, types, fns, structs, methods, b, diags, &child);
     }
 
     const ti = try a.create(TypeInfo);
-    ti.* = .{ .kind = .iface_fn, .name = "iface_fn" };
+    const ret_ty = if (lam.ret) |r|
+        try resolveTypeExpr(a, types, r, diags)
+    else if (body_ty) |bt|
+        bt
+    else
+        null;
+    ti.* = .{ .kind = .iface_fn, .name = "iface_fn", .fn_ret = ret_ty };
     return ti;
 }
 
