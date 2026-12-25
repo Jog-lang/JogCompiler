@@ -23,6 +23,7 @@ negatives=(
   "const_overflow.jog|constant overflow"
   "const_divzero.jog|division by zero"
   "const_shift.jog|constant shift past bit width"
+  "join_valued.jog|task.join() has no value"
 )
 
 for entry in "${negatives[@]}"; do

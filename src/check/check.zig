@@ -44,6 +44,8 @@ pub const TypeInfo = struct {
     tuple_elems: []*TypeInfo = &.{},
     /// Backing decl when `kind == .enum_ty` (payloads / comparability).
     enum_decl: ?*ast.EnumDecl = null,
+    /// Return type of a lambda/fn value (`kind == .iface_fn`) for call typing.
+    fn_ret: ?*TypeInfo = null,
 };
 
 pub const Diagnostic = struct {
@@ -849,6 +851,9 @@ fn checkStmt(
                     }
                 }
                 const it = try checkExpr(a, types, fns, structs, methods, scope, init, diags);
+                if (isJoinValueUse(init)) {
+                    try emitDiag(a, diags, init, vd.line, vd.col, "task.join() has no value; use it as a statement (valued join deferred)");
+                }
                 if (ty) |t| {
                     if (!canAssign(it, t)) {
                         try emitDiag(a, diags, init, vd.line, vd.col, try std.fmt.allocPrint(a, "cannot assign {s} to {s}", .{ it.name, t.name }));
@@ -903,6 +908,10 @@ fn checkStmt(
                     return;
                 };
                 const rt = try checkExpr(a, types, fns, structs, methods, scope, as.value, diags);
+                if (isJoinValueUse(as.value)) {
+                    try emitDiag(a, diags, as.value, 1, 1, "task.join() has no value; use it as a statement (valued join deferred)");
+                    return;
+                }
                 if (!canAssign(rt, v.ty)) {
                     try emitDiag(a, diags, as.value, 1, 1, "assignment type mismatch");
                 }
@@ -910,7 +919,12 @@ fn checkStmt(
         },
         .expr => |e| _ = try checkExpr(a, types, fns, structs, methods, scope, e, diags),
         .return_stmt => |re| {
-            if (re) |e| _ = try checkExpr(a, types, fns, structs, methods, scope, e, diags);
+            if (re) |e| {
+                if (isJoinValueUse(e)) {
+                    try emitDiag(a, diags, e, 1, 1, "task.join() has no value; use it as a statement (valued join deferred)");
+                }
+                _ = try checkExpr(a, types, fns, structs, methods, scope, e, diags);
+            }
         },
         .if_stmt => |ifs| {
             _ = try checkExpr(a, types, fns, structs, methods, scope, ifs.cond, diags);
@@ -949,6 +963,15 @@ fn nullCheckIdent(e: *ast.Expr) ?[]const u8 {
     if (b.left.* == .ident and b.right.* == .null_lit) return b.left.ident;
     if (b.right.* == .ident and b.left.* == .null_lit) return b.right.ident;
     return null;
+}
+
+/// A `task.join()` call result has no value yet (JOG-002.56; valued join is
+/// tracked separately as JOG-002.62) — only statement use is legal.
+fn isJoinValueUse(e: *ast.Expr) bool {
+    if (e.* != .call) return false;
+    const c = &e.call;
+    if (c.callee.* != .field) return false;
+    return std.mem.eql(u8, c.callee.field.name, "join");
 }
 
 fn lookupVar(scope: *Scope, name: []const u8) ?VarInfo {
@@ -1322,6 +1345,16 @@ fn checkExpr(
                     }
                     if (fd.ret) |r| return try resolveTypeExpr(a, types, r, diags);
                     return try voidType(a);
+                }
+                if (lookupVar(scope, c.callee.ident)) |v| {
+                    // Lambda/fn-value callee (`val f = (x) -> …; f(5)`): the call
+                    // result is the lambda's return type, not void (JOG-002.54).
+                    if (v.ty.kind == .iface_fn) {
+                        for (c.args) |arg| _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
+                        for (c.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
+                        if (v.ty.fn_ret) |r| return r;
+                        return try voidType(a);
+                    }
                 }
             }
             if (c.callee.* == .field) {
@@ -1905,14 +1938,21 @@ fn checkLambda(
         try child.vars.put(a, p.name, .{ .ty = ty, .mutable = false });
     }
 
+    var body_ty: ?*TypeInfo = null;
     if (lam.expr_body) |eb| {
-        _ = try checkExpr(a, types, fns, structs, methods, &child, eb, diags);
+        body_ty = try checkExpr(a, types, fns, structs, methods, &child, eb, diags);
     } else if (lam.block) |b| {
-        try checkBlock(a, types, fns, structs, methods, b, diags, &child);
+        body_ty = try checkBlockValue(a, types, fns, structs, methods, b, diags, &child);
     }
 
     const ti = try a.create(TypeInfo);
-    ti.* = .{ .kind = .iface_fn, .name = "iface_fn" };
+    const ret_ty = if (lam.ret) |r|
+        try resolveTypeExpr(a, types, r, diags)
+    else if (body_ty) |bt|
+        bt
+    else
+        null;
+    ti.* = .{ .kind = .iface_fn, .name = "iface_fn", .fn_ret = ret_ty };
     return ti;
 }
 
