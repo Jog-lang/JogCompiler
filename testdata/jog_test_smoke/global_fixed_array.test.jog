@@ -1,0 +1,58 @@
+import std.testing
+
+// JOG-002.49: package `var g: [N]T` must be multi-quad static storage indexed
+// upward — the same convention as local heap fixed arrays. Before the fix the
+// bare global name lowered to a `.gload` of the storage word (0), so an element
+// store wrote through address 0 (segfault) and element reads indexed downward
+// off the loaded word.
+
+struct G49Widget {
+    a: i64
+    b: i64
+}
+
+var g49a: [2]i64
+var g49w: [2]G49Widget
+var g49Calls: i64 = 0
+
+fn g49BumpIdx(): usize {
+    g49Calls += 1
+    return 0
+}
+
+@test
+fn globalScalarArrayStoreRead() with (t: testing.Testing) {
+    g49a[0] = 7
+    g49a[1] = 9
+    t.expect(g49a[0] == 7)
+    t.expect(g49a[1] == 9)
+}
+
+@test
+fn globalScalarArrayCompound() with (t: testing.Testing) {
+    g49a[0] = 10
+    g49a[0] += 5
+    t.expect(g49a[0] == 15)
+}
+
+@test
+fn globalArrayIndexSideEffectEvalsOnce() with (t: testing.Testing) {
+    g49Calls = 0
+    g49a[g49BumpIdx()] = 21
+    t.expect(g49Calls == 1)
+    t.expect(g49a[0] == 21)
+    g49Calls = 0
+    g49a[g49BumpIdx()] += 1
+    t.expect(g49Calls == 1)
+    t.expect(g49a[0] == 22)
+}
+
+@test
+fn globalStructArray() with (t: testing.Testing) {
+    g49w[0] = G49Widget(a: 40, b: 2)
+    g49w[1].a = 3
+    t.expect(g49w[0].a == 40)
+    t.expect(g49w[1].a == 3)
+    g49w[1].a += 4
+    t.expect(g49w[1].a == 7)
+}

@@ -94,3 +94,39 @@ fn ifaceVarInitEvalsOnce() with (t: testing.Testing) {
     t.expect(i47Calls == 1)
     t.expect(g.greet() == 42)
 }
+
+// JOG-002.51: the compound desugar must not lower the target index a second
+// time in the store dispatch — `xs[f()] += v` / `arr[f()].a += v` run the
+// side effect once and read+write the same element. (JOG-002.47 made
+// read/assign/addr eval-once for the non-compound forms only.)
+@test
+fn compoundIndexEvalsOnce() with (t: testing.Testing) {
+    var xs: [2]i64
+    xs[0] = 10
+    xs[1] = 20
+    i47Calls = 0
+    xs[i47BumpIdx()] += 5
+    t.expect(i47Calls == 1)
+    t.expect(xs[0] == 15)
+}
+
+// JOG-002.50: the field-on-index compound path must compute and store the
+// correct value with a constant index too (independent of eval count).
+// JOG-002.50: the field-on-index compound path must compute and store the
+// correct value with a constant index too (independent of eval count).
+@test
+fn compoundFieldConstantIndex() with (t: testing.Testing) {
+    var arr = i47Fresh()
+    arr[0].a += 3
+    t.expect(arr[0].a == 43)
+    t.expect(arr[1].a == 1)
+}
+
+@test
+fn compoundFieldIndexEvalsOnce() with (t: testing.Testing) {
+    var arr = i47Fresh()
+    i47Calls = 0
+    arr[i47BumpIdx()].a += 3
+    t.expect(i47Calls == 1)
+    t.expect(arr[0].a == 43)
+}
