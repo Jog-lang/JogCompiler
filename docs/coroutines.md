@@ -119,7 +119,7 @@ Runtime: `runtime/jogrt_scope.c` + `runtime/jogrt_chan.c` (BSS pools, freestandi
 
 - Trailing-lambda `scope() { }` fixed (JOG-244 / #72): empty `scope()` + same-line trailing block sugars to `scope_block`.
 - `go(fn, arg)` + `coro_drain` SEGV fixed (JOG-245): unwrap fat iface_fn `{code,env}` to the raw code pointer before `jogrt_go` (`examples/coro_yield.jog`).
-- Chan/select parking is cooperative (no multi-worker locks beyond the coro runtime); heavy cross-worker Chan stress is unproven.
+- Chan/select/join waits yield-spin under one runtime spinlock (JOG-002.58); cross-worker Chan stress is covered by `scripts/chan_stress.sh` (CI). True park needs an asm park-protocol follow-up, so spinning waiters cost CPU under contention.
 - Fixed max 32 coro slots, 16 workers, 4 Dispatcher pools; stacks via `mmap` (not charged to `alloc`).
 - Chase-Lev arrays are fixed-capacity (no grow); full queue panics.
 - IO pool shrink-beyond-min is deferred (grow only for now).
