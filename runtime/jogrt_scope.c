@@ -25,7 +25,8 @@ extern int64_t jogrt_coro_id(void);
 extern void jogrt_coro_park(void);
 extern void jogrt_coro_unpark(int64_t cid);
 extern void jogrt_panic(const void *msg, int64_t len);
-extern int64_t jogrt_task_begin(int64_t cid);
+extern int64_t jogrt_task_begin(int64_t cid, uint64_t token);
+extern void jogrt_task_join_arm(int64_t cid, uint64_t token);
 extern void jogrt_task_finish(void);
 
 static void scope_boot(void) {
@@ -125,16 +126,19 @@ int64_t jogrt_scope_cancelled(void *scope) {
     return s && s->cancelled ? 1 : 0;
 }
 
-/* Parent packs {fn, arg, scope} on its stack (lives until scope leave joins). */
+/* Parent packs {fn, arg, scope, token} on its stack (lives until scope leave joins). */
 typedef struct JogrtGoWrap {
     void (*fn)(void *);
     void *arg;
     void *scope;
+    uint64_t token;
 } JogrtGoWrap;
+
+static uint64_t jogrt_task_seq;
 
 void jogrt_scope_trampoline(void *p) {
     JogrtGoWrap *w = (JogrtGoWrap *)p;
-    jogrt_task_begin(jogrt_coro_id());
+    jogrt_task_begin(jogrt_coro_id(), w ? w->token : 0);
     if (w && w->fn) {
         w->fn(w->arg);
     }
@@ -147,6 +151,7 @@ void jogrt_scope_trampoline(void *p) {
 /* Returns Task id (coro slot). */
 int64_t jogrt_scope_go(void *scope, void *fn, void *arg, void *wrap) {
     JogrtGoWrap *w = (JogrtGoWrap *)wrap;
+    int64_t cid;
     scope_boot();
     if (!w) {
         static const char msg[] = "scope go missing wrap\n";
@@ -155,6 +160,9 @@ int64_t jogrt_scope_go(void *scope, void *fn, void *arg, void *wrap) {
     w->fn = (void (*)(void *))fn;
     w->arg = arg;
     w->scope = scope ? scope : jogrt_scope_current();
+    w->token = ++jogrt_task_seq;
     jogrt_scope_child_inc(w->scope);
-    return jogrt_go((void *)jogrt_scope_trampoline, w);
+    cid = jogrt_go((void *)jogrt_scope_trampoline, w);
+    jogrt_task_join_arm(cid, w->token);
+    return cid;
 }

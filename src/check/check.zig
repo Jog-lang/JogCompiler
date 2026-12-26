@@ -46,6 +46,8 @@ pub const TypeInfo = struct {
     enum_decl: ?*ast.EnumDecl = null,
     /// Return type of a lambda/fn value (`kind == .iface_fn`) for call typing.
     fn_ret: ?*TypeInfo = null,
+    /// JOG-002.62: child result of a `go` handle; non-null marks a Task.
+    task_ret: ?*TypeInfo = null,
 };
 
 pub const Diagnostic = struct {
@@ -851,8 +853,8 @@ fn checkStmt(
                     }
                 }
                 const it = try checkExpr(a, types, fns, structs, methods, scope, init, diags);
-                if (isJoinValueUse(init)) {
-                    try emitDiag(a, diags, init, vd.line, vd.col, "task.join() has no value; use it as a statement (valued join deferred)");
+                if (isJoinValueUse(init) and it.kind == .void_ty) {
+                    try emitDiag(a, diags, init, vd.line, vd.col, "task.join() has no value (child returns nothing); use it as a statement");
                 }
                 if (ty) |t| {
                     if (!canAssign(it, t)) {
@@ -908,8 +910,8 @@ fn checkStmt(
                     return;
                 };
                 const rt = try checkExpr(a, types, fns, structs, methods, scope, as.value, diags);
-                if (isJoinValueUse(as.value)) {
-                    try emitDiag(a, diags, as.value, 1, 1, "task.join() has no value; use it as a statement (valued join deferred)");
+                if (isJoinValueUse(as.value) and rt.kind == .void_ty) {
+                    try emitDiag(a, diags, as.value, 1, 1, "task.join() has no value (child returns nothing); use it as a statement");
                     return;
                 }
                 if (!canAssign(rt, v.ty)) {
@@ -920,10 +922,10 @@ fn checkStmt(
         .expr => |e| _ = try checkExpr(a, types, fns, structs, methods, scope, e, diags),
         .return_stmt => |re| {
             if (re) |e| {
-                if (isJoinValueUse(e)) {
-                    try emitDiag(a, diags, e, 1, 1, "task.join() has no value; use it as a statement (valued join deferred)");
+                const rt = try checkExpr(a, types, fns, structs, methods, scope, e, diags);
+                if (isJoinValueUse(e) and rt.kind == .void_ty) {
+                    try emitDiag(a, diags, e, 1, 1, "task.join() has no value (child returns nothing); use it as a statement");
                 }
-                _ = try checkExpr(a, types, fns, structs, methods, scope, e, diags);
             }
         },
         .if_stmt => |ifs| {
@@ -965,8 +967,62 @@ fn nullCheckIdent(e: *ast.Expr) ?[]const u8 {
     return null;
 }
 
-/// A `task.join()` call result has no value yet (JOG-002.56; valued join is
-/// tracked separately as JOG-002.62) — only statement use is legal.
+/// JOG-002.62: type of the first value-returning `return` in a go block —
+/// null means unit (no return value). Statements are walked recursively;
+/// nested go bodies are not (their returns belong to the inner task).
+fn inferGoBlockResultTy(
+    a: std.mem.Allocator,
+    types: *std.StringHashMapUnmanaged(*TypeInfo),
+    fns: *std.StringHashMapUnmanaged(*ast.FnDecl),
+    structs: *std.StringHashMapUnmanaged(*ast.StructDecl),
+    methods: *std.StringHashMapUnmanaged(*ast.MethodDecl),
+    scope: *Scope,
+    stmts: []ast.Stmt,
+) CheckError!?*TypeInfo {
+    for (stmts) |st| {
+        switch (st) {
+            .return_stmt => |re| {
+                if (re) |e| {
+                    // The body was already checked; scratch diags avoids dupes.
+                    var scratch: std.ArrayListUnmanaged(Diagnostic) = .{};
+                    return try checkExpr(a, types, fns, structs, methods, scope, e, &scratch);
+                }
+            },
+            .if_stmt => |ifs| {
+                if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, ifs.then_block.stmts)) |t| return t;
+                if (ifs.else_block) |eb| {
+                    if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, eb.stmts)) |t| return t;
+                }
+            },
+            .while_stmt => |ws| {
+                if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, ws.body.stmts)) |t| return t;
+            },
+            .for_in_stmt => |fs| {
+                if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, fs.body.stmts)) |t| return t;
+            },
+            .with_stmt => |ws| {
+                if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, ws.body.stmts)) |t| return t;
+            },
+            .expr => |e| {
+                switch (e.*) {
+                    .scope_block => |sb| {
+                        if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, sb.body.stmts)) |t| return t;
+                    },
+                    .select_block => |sb| {
+                        if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, sb.body.stmts)) |t| return t;
+                    },
+                    else => {},
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// A `task.join()` call result on a unit task (or a non-task receiver) has
+/// no value (JOG-002.56; valued join for value-returning tasks is JOG-002.62)
+/// — only statement use is legal.
 fn isJoinValueUse(e: *ast.Expr) bool {
     if (e.* != .call) return false;
     const c = &e.call;
@@ -1274,8 +1330,13 @@ fn checkExpr(
                     std.mem.eql(u8, fname, "join") or std.mem.eql(u8, fname, "init") or
                     std.mem.eql(u8, fname, "cancel")))
                 {
-                    _ = try checkExpr(a, types, fns, structs, methods, scope, c.callee.field.base, diags);
+                    const base_ti = try checkExpr(a, types, fns, structs, methods, scope, c.callee.field.base, diags);
                     for (c.args) |arg| _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
+                    // JOG-002.62: valued join returns the child's result type;
+                    // a unit task's join is void (diagnosed at value use sites).
+                    if (std.mem.eql(u8, fname, "join")) {
+                        if (base_ti.task_ret) |rt| return rt;
+                    }
                     return try voidType(a);
                 }
             }
@@ -1565,6 +1626,11 @@ fn checkExpr(
                     return ti;
                 };
             }
+            // `[]T` resolves to a struct_ty carrying the element in pointee
+            // (same shape `.slice` already reads); indexing it yields T, not i64.
+            if (base.kind == .struct_ty and base.pointee != null) {
+                return base.pointee.?;
+            }
             const ti = try a.create(TypeInfo);
             ti.* = .{ .kind = .i64_ty, .name = "i64", .bits = 64, .unsigned = false };
             return ti;
@@ -1769,11 +1835,17 @@ fn checkExpr(
             for (gb.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
             // Body sees parent locals (captures by address at lower time).
             try checkBlock(a, types, fns, structs, methods, gb.body, diags, scope);
-            return try voidType(a); // Task handle is opaque i64 at lower
+            // JOG-002.62: handle carries the child's result type (void = unit).
+            const ret_ty = try inferGoBlockResultTy(a, types, fns, structs, methods, scope, gb.body.stmts) orelse try voidType(a);
+            const ti = try a.create(TypeInfo);
+            ti.* = .{ .kind = .i64_ty, .name = "Task", .bits = 64, .unsigned = false, .task_ret = ret_ty };
+            return ti;
         },
         .go_expr => |ge| {
-            _ = try checkExpr(a, types, fns, structs, methods, scope, ge, diags);
-            return try voidType(a);
+            const ret_ty = try checkExpr(a, types, fns, structs, methods, scope, ge, diags);
+            const ti = try a.create(TypeInfo);
+            ti.* = .{ .kind = .i64_ty, .name = "Task", .bits = 64, .unsigned = false, .task_ret = ret_ty };
+            return ti;
         },
         .scope_block => |sb| {
             try checkBlock(a, types, fns, structs, methods, sb.body, diags, scope);

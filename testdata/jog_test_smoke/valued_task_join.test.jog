@@ -1,0 +1,58 @@
+// JOG-002.62: valued task.join() returns the child's value (i64, wide struct, tuple).
+// One @test / one dispatcher_single(): installing the single dispatcher twice in
+// one test process crashes (pre-existing harness limitation, filed separately).
+import std.testing
+
+struct J262Pair {
+    a: i64
+    b: i64
+}
+
+fn j262Compute(): i64 {
+    return 40 + 2
+}
+
+@test
+fn j262ValuedJoin() with (t: testing.Testing) {
+    dispatcher_single()
+
+    // i64 result from a helper fn call
+    scope {
+        val task = go {
+            return j262Compute()
+        }
+        val v = task.join()
+        t.expect(v == 42)
+    }
+
+    // Wide struct result: the child exits before join reads the contents.
+    scope {
+        val task = go {
+            yield()
+            return J262Pair(a: 3, b: 4)
+        }
+        val p = task.join()
+        t.expect(p.a == 3)
+        t.expect(p.b == 4)
+    }
+
+    // Tuple result
+    scope {
+        val task = go {
+            return (7, 9)
+        }
+        val (a, b) = task.join()
+        t.expect(a == 7)
+        t.expect(b == 9)
+    }
+
+    // Unit task: statement join still waits and has no value.
+    var got: i64 = 0
+    scope {
+        val task = go {
+            got = 42
+        }
+        task.join()
+    }
+    t.expect(got == 42)
+}

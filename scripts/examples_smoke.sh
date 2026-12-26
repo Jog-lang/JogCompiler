@@ -28,6 +28,7 @@ examples=(
   coro_pool.jog
   coro_with_dispatcher.jog
   coro_io_dispatcher.jog
+  coro_task_join.jog
   spawn.jog
   while_ops.jog
   for_continue.jog

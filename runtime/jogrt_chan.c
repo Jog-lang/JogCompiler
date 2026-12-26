@@ -62,6 +62,11 @@ struct CoroSide {
     void *result;
     uint64_t result_size;
     int64_t join_waiter;
+    /* JOG-002.62: per-spawn token. Coro slots are recycled while the old
+       task_done/result linger until the child starts; joining on spawn picks
+       the current token so a stale done cannot satisfy a new join. */
+    uint64_t task_token;
+    uint64_t join_token;
 };
 
 static Chan jogrt_chans[JOGRT_CHAN_MAX];
@@ -695,16 +700,24 @@ void *jogrt_err_closed(void) {
 
 /* ---- Task ---- */
 
-int64_t jogrt_task_begin(int64_t cid) {
+int64_t jogrt_task_begin(int64_t cid, uint64_t token) {
     CoroSide *side;
     if (cid <= 0 || cid >= JOGRT_CORO_MAX) panic_msg("bad task id\n");
     side = side_of(cid);
     side->task_live = 1;
-    side->task_done = 0;
+    __atomic_store_n(&side->task_done, 0, __ATOMIC_RELAXED);
     side->result = 0;
     side->result_size = 0;
-    /* Preserve has_joiner / join_waiter if parent already called join. */
+    /* Token lands last (release): a join seeing the new token also sees the
+       cleared done/result above. */
+    __atomic_store_n(&side->task_token, token, __ATOMIC_RELEASE);
     return cid;
+}
+
+/* Parent records the token for the task it just spawned (same thread). */
+void jogrt_task_join_arm(int64_t cid, uint64_t token) {
+    if (cid <= 0 || cid >= JOGRT_CORO_MAX) panic_msg("bad task id\n");
+    side_of(cid)->join_token = token;
 }
 
 void jogrt_task_set(const void *ptr, uint64_t size) {
@@ -718,7 +731,7 @@ void jogrt_task_set(const void *ptr, uint64_t size) {
 
 void jogrt_task_finish(void) {
     CoroSide *side = current_side();
-    side->task_done = 1;
+    __atomic_store_n(&side->task_done, 1, __ATOMIC_RELEASE);
     if (side->has_joiner) {
         int64_t w = side->join_waiter;
         side->has_joiner = 0;
@@ -728,17 +741,21 @@ void jogrt_task_finish(void) {
 
 void jogrt_task_join(int64_t task, void *out, uint64_t size) {
     CoroSide *target;
-    uint64_t n;
+    uint64_t n, want;
     if (task <= 0 || task >= JOGRT_CORO_MAX) panic_msg("task join is missing a task\n");
     target = side_of(task);
-    if (!target->task_done) {
+    want = target->join_token;
+    if (!(__atomic_load_n(&target->task_token, __ATOMIC_ACQUIRE) == want &&
+          __atomic_load_n(&target->task_done, __ATOMIC_ACQUIRE))) {
         target->join_waiter = jogrt_coro_id();
         target->has_joiner = 1;
-        if (jogrt_coro_id() == 0) {
-            while (!target->task_done) jogrt_yield();
-        } else {
-            jogrt_coro_park();
+        /* JOG-002.62: yield-spin until this spawn's token is done (a recycled
+           coro slot may carry a stale done=1/result from the previous task). */
+        while (!(__atomic_load_n(&target->task_token, __ATOMIC_ACQUIRE) == want &&
+                 __atomic_load_n(&target->task_done, __ATOMIC_ACQUIRE))) {
+            jogrt_yield();
         }
+        target->has_joiner = 0;
     }
     if (!out || size == 0) return;
     n = target->result_size;

@@ -1630,6 +1630,15 @@ const PendingGoFn = struct {
     capture_names: [][]const u8,
 };
 
+/// JOG-002.62: what a `go` task slot will hand back through `task.join()`.
+/// Scalar results are one word; struct results copy `width` bytes of contents
+/// (the child's stack dies before the join); tuples copy `width` packed words.
+const TaskResult = struct {
+    kind: enum { scalar, struct_val, tuple },
+    width: u32 = 8,
+    name: []const u8 = "",
+};
+
 const Ctx = struct {
     a: std.mem.Allocator,
     strings: *std.ArrayListUnmanaged([]const u8),
@@ -1680,6 +1689,8 @@ const Ctx = struct {
     /// Inside a go child: env param slot + capture name → index in env pointer array.
     env_slot: ?u32 = null,
     capture_map: ?*const std.StringHashMapUnmanaged(u32) = null,
+    /// JOG-002.62: task handle slot → child result shape (function-local).
+    task_results: std.AutoHashMapUnmanaged(u32, TaskResult) = .{},
     /// `type Name: f64` distinct/alias → underlying leaf (floatish resolution).
     type_aliases: *const std.StringHashMapUnmanaged([]const u8),
     /// Synthetic lambdas / adapters lowered during expression lowering.
@@ -2800,6 +2811,7 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                 const slot = try ctx.fresh();
                 try ctx.slots.put(ctx.a, vd.name, slot);
                 try ctx.emit(.{ .op = .copy, .dst = slot, .src0 = v });
+                try copyTaskResult(ctx, slot, v);
                 try ctx.meta.put(ctx.a, vd.name, sm);
                 return;
             }
@@ -2999,6 +3011,7 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                     }
                 }
                 try ctx.emit(.{ .op = .copy, .dst = slot, .src0 = v });
+                try copyTaskResult(ctx, slot, v);
             } else if (ctx.global_map.get(as.name)) |gi| {
                 // JOG-002.19: struct value globals hold the struct inline (read side
                 // is `gaddr`). Copy the layout bytes from the value header, not a bare
@@ -3067,13 +3080,13 @@ fn lowerStmt(ctx: *Ctx, stmt: ast.Stmt) LowerError!void {
                     try emitAllDefersFiltered(ctx, false);
                     const end_pos: i64 = @intCast(ctx.insts.items.len);
                     ctx.insts.items[jmp_i].aux = end_pos;
-                    try emitTaskSetIfGoChild(ctx, ret_slot);
+                    try emitTaskSetIfGoChild(ctx, ret_slot, re);
                     try ctx.emit(.{ .op = .ret, .src0 = ret_slot });
                     return;
                 }
             }
             try emitAllDefersFiltered(ctx, error_path);
-            try emitTaskSetIfGoChild(ctx, ret_slot);
+            try emitTaskSetIfGoChild(ctx, ret_slot, re);
             try ctx.emit(.{ .op = .ret, .src0 = ret_slot });
         },
         .defer_stmt => |ds| {
@@ -3418,6 +3431,21 @@ fn inferMetaFromExpr(ctx: *Ctx, e: *ast.Expr) ?SlotMeta {
                 }
             }
             if (c.callee.* == .field) {
+                // JOG-002.62: valued task.join() takes its result meta from the
+                // handle's recorded task result (struct/tuple pointer shapes).
+                if (std.mem.eql(u8, c.callee.field.name, "join") and c.callee.field.base.* == .ident) {
+                    if (ctx.slots.get(c.callee.field.base.ident)) |hslot| {
+                        if (ctx.task_results.get(hslot)) |tr| {
+                            if (tr.kind == .struct_val and tr.name.len > 0)
+                                return .{ .kind = .struct_ptr, .type_name = tr.name };
+                            if (tr.kind == .tuple) {
+                                const tn = ensureTupleStruct(ctx.a, ctx.structs, tr.width / 8) catch return null;
+                                return .{ .kind = .struct_ptr, .type_name = tn };
+                            }
+                            return .{ .kind = .scalar, .type_name = if (tr.name.len > 0) tr.name else "i64" };
+                        }
+                    }
+                }
                 // Chan<T>.init → Chan__T opaque pointer.
                 if (c.callee.field.base.* == .type_value) {
                     const tv = c.callee.field.base.type_value;
@@ -5520,9 +5548,9 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             const fcid = ctx.callee_map.get(name).?;
             try ctx.emit(.{ .op = .saddr, .dst = fn_addr, .aux = -1 - @as(i64, @intCast(fcid)) });
 
-            // GoWrap { fn, arg, scope } — 24 bytes; bump heap until scope leave.
+            // GoWrap { fn, arg, scope, token } — 32 bytes; bump heap until scope leave.
             const wraps = try ctx.fresh();
-            try ctx.emit(.{ .op = .iconst, .dst = wraps, .aux = 24 });
+            try ctx.emit(.{ .op = .iconst, .dst = wraps, .aux = 32 });
             const wcid = ctx.callee_map.get("jogrt_alloc").?;
             const wrap = try ctx.fresh();
             var wallo = Inst{ .op = .call, .dst = wrap, .aux = wcid, .arity = 1 };
@@ -5537,6 +5565,8 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             ginst.args[2] = env_ptr;
             ginst.args[3] = wrap;
             try ctx.emit(ginst);
+            // JOG-002.62: remember the child's result shape by handle slot.
+            if (inferGoResult(ctx, gb.body)) |tr| try ctx.task_results.put(ctx.a, task, tr);
             return task;
         },
         .go_expr => |ge| {
@@ -5570,17 +5600,98 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
     }
 }
 
-fn emitTaskSetIfGoChild(ctx: *Ctx, ret_slot: u32) LowerError!void {
+fn emitTaskSetIfGoChild(ctx: *Ctx, ret_slot: u32, re: ?*ast.Expr) LowerError!void {
     if (ctx.capture_map == null or ret_slot == none) return;
-    const vaddr = try ctx.fresh();
-    try ctx.emit(.{ .op = .lea_slot, .dst = vaddr, .src0 = ret_slot });
+    // JOG-002.62: width-aware capture. Struct returns hold the struct ADDRESS
+    // (its storage dies with the child) so copy contents; tuples hold a packed
+    // words pointer; scalars live in the slot itself.
+    var vaddr: u32 = none;
+    var size: i64 = 8;
+    if (re) |e| {
+        if (e.* == .tuple) {
+            vaddr = ret_slot;
+            size = @intCast(e.tuple.len * 8);
+        } else if (inferMetaFromExpr(ctx, e)) |m| {
+            if (m.kind == .struct_ptr and m.type_name.len > 0 and ctx.structs.contains(m.type_name)) {
+                vaddr = ret_slot;
+                size = layoutSizeOf(ctx, m.type_name);
+            }
+        }
+    }
+    if (vaddr == none) {
+        vaddr = try ctx.fresh();
+        try ctx.emit(.{ .op = .lea_slot, .dst = vaddr, .src0 = ret_slot });
+    }
     const sz = try ctx.fresh();
-    try ctx.emit(.{ .op = .iconst, .dst = sz, .aux = 8 });
+    try ctx.emit(.{ .op = .iconst, .dst = sz, .aux = @intCast(size) });
     const tcid = ctx.callee_map.get("jogrt_task_set").?;
     var tinst = Inst{ .op = .call, .dst = none, .aux = tcid, .arity = 2 };
     tinst.args[0] = vaddr;
     tinst.args[1] = sz;
     try ctx.emit(tinst);
+}
+
+/// JOG-002.62: first value-returning `return` in a go body. Statements are
+/// walked recursively; nested go bodies are not (their returns belong to the
+/// inner task).
+fn findGoReturnExpr(stmts: []ast.Stmt) ?*ast.Expr {
+    for (stmts) |st| {
+        switch (st) {
+            .return_stmt => |re| {
+                if (re) |e| return e;
+            },
+            .if_stmt => |ifs| {
+                if (findGoReturnExpr(ifs.then_block.stmts)) |e| return e;
+                if (ifs.else_block) |eb| {
+                    if (findGoReturnExpr(eb.stmts)) |e| return e;
+                }
+            },
+            .while_stmt => |ws| {
+                if (findGoReturnExpr(ws.body.stmts)) |e| return e;
+            },
+            .for_in_stmt => |fs| {
+                if (findGoReturnExpr(fs.body.stmts)) |e| return e;
+            },
+            .with_stmt => |ws| {
+                if (findGoReturnExpr(ws.body.stmts)) |e| return e;
+            },
+            .expr => |e| {
+                switch (e.*) {
+                    .scope_block => |sb| {
+                        if (findGoReturnExpr(sb.body.stmts)) |r| return r;
+                    },
+                    .select_block => |sb| {
+                        if (findGoReturnExpr(sb.body.stmts)) |r| return r;
+                    },
+                    else => {},
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// JOG-002.62: child result shape for a go body (null = unit, no return value).
+fn inferGoResult(ctx: *Ctx, body: *ast.Block) ?TaskResult {
+    const re = findGoReturnExpr(body.stmts) orelse return null;
+    if (re.* == .tuple) {
+        const n: u32 = @intCast(re.tuple.len);
+        return .{ .kind = .tuple, .width = n * 8, .name = "tup" };
+    }
+    if (inferMetaFromExpr(ctx, re)) |m| {
+        if (m.kind == .struct_ptr and m.type_name.len > 0 and ctx.structs.contains(m.type_name)) {
+            const w = layoutSizeOf(ctx, m.type_name);
+            if (w > 0) return .{ .kind = .struct_val, .width = @intCast(w), .name = m.type_name };
+        }
+        if (m.kind == .scalar and m.type_name.len > 0) return .{ .kind = .scalar, .width = 8, .name = m.type_name };
+    }
+    return .{ .kind = .scalar, .width = 8, .name = "i64" };
+}
+
+/// JOG-002.62: a handle copied between slots keeps its result shape.
+fn copyTaskResult(ctx: *Ctx, dst: u32, src: u32) !void {
+    if (ctx.task_results.get(src)) |tr| try ctx.task_results.put(ctx.a, dst, tr);
 }
 
 fn chanElemSize(ctx: *Ctx, mangled: []const u8) i64 {
@@ -5679,14 +5790,48 @@ fn lowerChanOrTaskCall(ctx: *Ctx, c: ast.Call) LowerError!?u32 {
 
     if (treat_task and std.mem.eql(u8, fname, "join")) {
         const task = try lowerExpr(ctx, base_expr);
-        // Unit join: size 0. Valued: assume i64 (8) for this slice.
+        const tr = ctx.task_results.get(task);
+        const cid = ctx.callee_map.get("jogrt_task_join").?;
+        // JOG-002.62: valued join. Untracked handles (e.g. passed through a
+        // helper fn) keep the scalar-8 fallback; unit tasks are size 0 at set.
+        if (tr != null and tr.?.kind == .struct_val) {
+            // Struct result: durable block of `width` bytes, filled by join.
+            const sz = try ctx.fresh();
+            try ctx.emit(.{ .op = .iconst, .dst = sz, .aux = @intCast(tr.?.width) });
+            const acid = ctx.callee_map.get("jogrt_alloc").?;
+            const buf = try ctx.fresh();
+            var allo = Inst{ .op = .call, .dst = buf, .aux = acid, .arity = 1 };
+            allo.args[0] = sz;
+            try ctx.emit(allo);
+            var inst = Inst{ .op = .call, .dst = none, .aux = cid, .arity = 3 };
+            inst.args[0] = task;
+            inst.args[1] = buf;
+            inst.args[2] = sz;
+            try ctx.emit(inst);
+            return buf;
+        }
+        if (tr != null and tr.?.kind == .tuple) {
+            // Tuple result: packed words in the ret arena (matches packTupleWords).
+            const sz = try ctx.fresh();
+            try ctx.emit(.{ .op = .iconst, .dst = sz, .aux = @intCast(tr.?.width) });
+            const rcid = ctx.callee_map.get("jogrt_ret_alloc").?;
+            const buf = try ctx.fresh();
+            var allo = Inst{ .op = .call, .dst = buf, .aux = rcid, .arity = 1 };
+            allo.args[0] = sz;
+            try ctx.emit(allo);
+            var inst = Inst{ .op = .call, .dst = none, .aux = cid, .arity = 3 };
+            inst.args[0] = task;
+            inst.args[1] = buf;
+            inst.args[2] = sz;
+            try ctx.emit(inst);
+            return buf;
+        }
         const out = try ctx.fresh();
         try ctx.emit(.{ .op = .iconst, .dst = out, .aux = 0 });
         const oaddr = try ctx.fresh();
         try ctx.emit(.{ .op = .lea_slot, .dst = oaddr, .src0 = out });
         const sz = try ctx.fresh();
         try ctx.emit(.{ .op = .iconst, .dst = sz, .aux = 8 });
-        const cid = ctx.callee_map.get("jogrt_task_join").?;
         var inst = Inst{ .op = .call, .dst = none, .aux = cid, .arity = 3 };
         inst.args[0] = task;
         inst.args[1] = oaddr;
