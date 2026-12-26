@@ -1,0 +1,53 @@
+import std.testing
+
+// JOG-002.55: a struct literal that names an embedded (promoted) field must
+// lower — both the flattened `Player(id: 7, hp: 9)` and the nested
+// `Player(Entity(id: 7), hp: 9)` forms. Struct first in decl order (a var
+// referencing a later struct type is a separate pre-existing artifact).
+struct Entity { id: i64 }
+struct Player { Entity; hp: i64 }
+struct Player2 { hp: i64; Entity }
+struct Player3 { Entity; w: str }
+
+@test
+fn embeddedFlat() with (t: testing.Testing) {
+    var p = Player(id: 7, hp: 9)
+    t.expect(p.id == 7)
+    t.expect(p.hp == 9)
+    t.expect(p.id + p.hp == 16)
+}
+
+@test
+fn embeddedNested() with (t: testing.Testing) {
+    var p = Player(Entity(id: 7), hp: 9)
+    t.expect(p.id == 7)
+    t.expect(p.hp == 9)
+}
+
+@test
+fn embeddedNestedOnly() with (t: testing.Testing) {
+    var p = Player(Entity(id: 7))
+    t.expect(p.id == 7)
+    t.expect(p.hp == 0)
+}
+
+@test
+fn embeddedNonZeroOffset() with (t: testing.Testing) {
+    var p = Player2(hp: 9, id: 7)
+    t.expect(p.hp == 9)
+    t.expect(p.id == 7)
+}
+
+@test
+fn embeddedNonZeroOffsetNested() with (t: testing.Testing) {
+    var p = Player2(Entity(id: 7), hp: 9)
+    t.expect(p.id == 7)
+    t.expect(p.hp == 9)
+}
+
+@test
+fn embeddedWithStrField() with (t: testing.Testing) {
+    var p = Player3(Entity(id: 7), w: "hi")
+    t.expect(p.id == 7)
+    t.expect(p.w == "hi")
+}
