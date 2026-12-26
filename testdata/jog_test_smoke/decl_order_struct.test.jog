@@ -1,0 +1,30 @@
+// JOG-002.65: var-before-struct is valid Jog; the global must get
+// is_struct_value regardless of declaration order (was: segfault on return).
+import std.testing
+
+var j265g: J265Late
+struct J265Late { v: i64 }
+
+var j265w: J265Wide
+struct J265Wide {
+    a: i64
+    b: i64
+}
+
+fn j265ReturnLate(): J265Late { return j265g }
+fn j265ReturnWide(): J265Wide { return j265w }
+
+@test
+fn declOrderStruct() with (t: testing.Testing) {
+    j265g.v = 7
+    j265w.a = 3
+    j265w.b = 4
+    val x = j265ReturnLate()
+    t.expect(x.v == 7)
+    val w = j265ReturnWide()
+    t.expect(w.a == 3)
+    t.expect(w.b == 4)
+    j265g.v = 9
+    val y = j265ReturnLate()
+    t.expect(y.v == 9)
+}

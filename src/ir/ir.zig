@@ -529,6 +529,22 @@ pub fn lower(parent: std.mem.Allocator, file: *const ast.File, cr: *const check.
     // Receiver type name → template methods (`List` → [*List<T>.push, …]).
     var generic_methods: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(ast.MethodDecl)) = .{};
 
+    // JOG-002.65: register all struct types before any global/var/object
+    // lowering so structs.contains (is_struct_value) and layout sizing do
+    // not depend on declaration order.
+    for (file.decls) |d| {
+        switch (d) {
+            .struct_decl => |sd| {
+                if (sd.type_params.len > 0) {
+                    try generic_structs.put(a, sd.name, sd);
+                } else {
+                    try structs.put(a, sd.name, .{ .fields = sd.fields });
+                }
+            },
+            else => {},
+        }
+    }
+
     for (file.decls) |d| {
         switch (d) {
             .type_alias => |ta| {
