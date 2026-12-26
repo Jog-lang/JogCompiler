@@ -1,0 +1,38 @@
+// JOG-002.58: cross-worker channel stress. Default pool (multi-worker).
+// Phase A: rendezvous pipeline checksum. Phase B: buffered + close drain.
+// Phase C: valued task.join loop. Expected: ok
+fn main() {
+    var sum: i64 = 0
+    scope {
+        val ch = Chan<i64>.init(0)
+        go {
+            for i in 0..100 {
+                ch.send(i)
+            }
+            ch.close()
+        }
+        for v in ch {
+            sum = sum + v
+        }
+    }
+    scope {
+        val ch2 = Chan<i64>.init(4)
+        go {
+            ch2.send(1)
+            ch2.send(2)
+            ch2.close()
+        }
+        for v in ch2 {
+            sum = sum + v
+        }
+    }
+    scope {
+        val t = go { return 42 }
+        sum = sum + t.join()
+    }
+    if sum == 4950 + 3 + 42 {
+        print("ok\n")
+    } else {
+        print("bad\n")
+    }
+}

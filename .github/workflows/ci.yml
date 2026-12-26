@@ -44,6 +44,9 @@ jobs:
       - name: Example build+run sweep (README set)
         run: bash scripts/examples_smoke.sh
 
+      - name: Cross-worker channel/join stress (JOG-002.58)
+        run: ROUNDS=10 bash scripts/chan_stress.sh
+
   # wasm smoke deferred (see JOG-002.01 notes): `jog --target wasm32-emscripten`
   # emits C then shells out to emcc (driver findEmcc: $EMCC → local path → PATH),
   # so the job needs an emsdk setup step + an output file-exists check. Add once

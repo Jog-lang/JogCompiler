@@ -1,7 +1,7 @@
-// JOG-002.56: a `task.join()` call result has no value yet. Assigning it,
-// binding it to a var, or returning it must be diagnosed at check (valued
-// join is deferred — JOG-002.62); only statement use (`task.join()` alone)
-// is legal and still waits.
+// JOG-002.56 / JOG-002.62: a valued task.join() is legal when the child
+// returns a value; assigning, binding, or returning the join of a unit task
+// (or of a non-task receiver) is still diagnosed at check. Statement use
+// (`task.join()`) is always legal and waits.
 
 struct Task {}
 
@@ -19,4 +19,13 @@ fn init() {
 fn ret(): i64 {
     var t: Task
     return t.join()
+}
+
+fn unitInit() {
+    scope {
+        val t = go {
+            yield()
+        }
+        val v = t.join()
+    }
 }

@@ -599,6 +599,7 @@ test {
     _ = @import("parse/parse.zig");
     _ = @import("check/check.zig");
     _ = @import("codegen/asm.zig");
+    _ = @import("codegen/link.zig");
     _ = @import("mod/mod.zig");
     _ = @import("driver/ide.zig");
     _ = @import("driver/fuzz.zig");

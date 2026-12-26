@@ -1,12 +1,9 @@
-// JOG-242: Task.join as a statement — go { } tasks written by address take
-// effect before join() returns (the valued result of join is deferred,
-// JOG-002.56 / JOG-002.62; only statement use is legal today).
-// Expected: 42
+// JOG-242 / JOG-002.62: Task.join — statement form waits; valued form returns
+// the child's result. Expected: 42
 
 fn main() {
     dispatcher_single()
     var got: i64 = 0
-    var got2: i64 = 0
     scope {
         val t = go {
             yield()
@@ -15,15 +12,14 @@ fn main() {
             got = got + 2
         }
         val t2 = go {
-            yield()
-            got2 = got2 + 42
+            return 42
         }
+        val v = t2.join()
         t.join()
-        t2.join()
-    }
-    if got == 42 && got2 == 42 {
-        print("42\n")
-    } else {
-        print("bad\n")
+        if got == 42 && v == 42 {
+            print("42\n")
+        } else {
+            print("bad\n")
+        }
     }
 }

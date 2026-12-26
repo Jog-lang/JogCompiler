@@ -58,10 +58,13 @@ struct CoroSide {
     /* Task */
     int task_live;
     int task_done;
-    int has_joiner;
     void *result;
     uint64_t result_size;
-    int64_t join_waiter;
+    /* JOG-002.62: per-spawn token. Coro slots are recycled while the old
+       task_done/result linger until the child starts; joining on spawn picks
+       the current token so a stale done cannot satisfy a new join. */
+    uint64_t task_token;
+    uint64_t join_token;
 };
 
 static Chan jogrt_chans[JOGRT_CHAN_MAX];
@@ -122,28 +125,43 @@ static int coro_cancelled(void) {
     return jogrt_scope_cancelled(jogrt_scope_current()) != 0;
 }
 
+/* JOG-002.58: waiters yield-spin; unparking a running coro would double-enqueue it. */
 static void wake_coro(int64_t cid) {
-    if (cid <= 0) return; /* main yield-spins */
-    jogrt_coro_unpark(cid);
+    (void)cid;
 }
 
-/* ---- wait queues ---- */
+/* JOG-002.58: one runtime spinlock guards all Chan state, waiter queues and
+   select claim/unlink across worker threads. A single lock keeps multi-chan
+   select check+enqueue atomic and avoids cross-chan lock ordering. Nothing
+   holds it across a yield/park_wait. */
+static int jogrt_chans_lock;
+
+static void chans_lock(void) {
+    while (__atomic_exchange_n(&jogrt_chans_lock, 1, __ATOMIC_ACQUIRE)) {
+    }
+}
+
+static void chans_unlock(void) {
+    __atomic_store_n(&jogrt_chans_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* ---- wait queues (caller holds chans_lock unless noted) ---- */
 
 static void waiter_unlink(Chan *chan, Waiter *waiter) {
     Waiter **head;
     if (!waiter || !waiter->live) return;
     head = waiter->kind == SEL_SEND ? &chan->send_q : &chan->recv_q;
-    waiter->live = 0;
     if (waiter->prev) waiter->prev->next = waiter->next;
     else if (*head == waiter) *head = waiter->next;
     if (waiter->next) waiter->next->prev = waiter->prev;
     waiter->next = 0;
     waiter->prev = 0;
+    __atomic_store_n(&waiter->live, 0, __ATOMIC_RELEASE);
 }
 
 static void waiter_push(Waiter **head, Waiter *waiter) {
     Waiter *tail;
-    waiter->live = 1;
+    __atomic_store_n(&waiter->live, 1, __ATOMIC_RELEASE);
     waiter->next = 0;
     waiter->prev = 0;
     if (!*head) {
@@ -176,7 +194,7 @@ static int claim_select(Waiter *waiter, int status, const void *src, int copy_to
         waiter_unlink(waiter->chan, waiter);
         return 0;
     }
-    side->sel_claimed = 1;
+    __atomic_store_n(&side->sel_claimed, 1, __ATOMIC_RELEASE);
     side->sel_chosen = waiter->select_case;
     side->sel_status = status;
     selected = &side->cases[waiter->select_case];
@@ -287,44 +305,14 @@ static int poll_send(Chan *chan, const void *src) {
     return -1;
 }
 
-static void park_wait(CoroSide *side) {
-    int64_t cid = jogrt_coro_id();
-    if (cid == 0) {
-        /* Home stack: park is a no-op; yield until waiter completes. */
-        while (side->park_waiter && side->park_waiter->live) {
-            if (coro_cancelled()) {
-                side->op_status = OP_CANCELLED;
-                if (side->park_chan && side->park_waiter) {
-                    waiter_unlink(side->park_chan, side->park_waiter);
-                }
-                side->park_chan = 0;
-                side->park_waiter = 0;
-                return;
-            }
-            jogrt_yield();
-        }
-        return;
+static void park_wait(CoroSide *side, Waiter *waiter) {
+    /* JOG-002.58: yield-spin until served; true park needs an asm park-protocol
+       fix (follow-up). */
+    (void)side;
+    while (__atomic_load_n(&waiter->live, __ATOMIC_ACQUIRE)) {
+        if (coro_cancelled()) break;
+        jogrt_yield();
     }
-    jogrt_coro_park();
-}
-
-static int32_t park_op(Chan *chan, Waiter *waiter, int kind) {
-    CoroSide *side = current_side();
-    if (coro_cancelled()) return OP_CANCELLED;
-    waiter->coro = jogrt_coro_id();
-    waiter->kind = kind;
-    waiter->chan = chan;
-    waiter->select_case = -1;
-    waiter_push(kind == SEL_SEND ? &chan->send_q : &chan->recv_q, waiter);
-    side->park_chan = chan;
-    side->park_waiter = waiter;
-    side->op_status = OP_OK;
-    park_wait(side);
-    if (waiter->live) waiter_unlink(chan, waiter);
-    side->park_chan = 0;
-    side->park_waiter = 0;
-    if (coro_cancelled() && side->op_status == OP_OK) return OP_CANCELLED;
-    return (int32_t)side->op_status;
 }
 
 /* ---- public Chan API ---- */
@@ -333,6 +321,7 @@ void *jogrt_chan_init(uint64_t elem_size, uint64_t cap) {
     int i;
     Chan *chan;
     if (elem_size == 0) panic_msg("channel element size is zero\n");
+    chans_lock();
     for (i = 0; i < JOGRT_CHAN_MAX; i++) {
         if (!jogrt_chans[i].in_use) {
             chan = &jogrt_chans[i];
@@ -345,9 +334,11 @@ void *jogrt_chan_init(uint64_t elem_size, uint64_t cap) {
                 if (!chan->buf) panic_msg("out of memory\n");
                 mem_set(chan->buf, 0, cap * elem_size);
             }
+            chans_unlock();
             return chan;
         }
     }
+    chans_unlock();
     panic_msg("channel pool exhausted\n");
     return 0;
 }
@@ -355,15 +346,24 @@ void *jogrt_chan_init(uint64_t elem_size, uint64_t cap) {
 void jogrt_chan_free(void *chan) {
     Chan *target = (Chan *)chan;
     if (!target) return;
-    if (target->send_q || target->recv_q) return;
+    chans_lock();
+    if (target->send_q || target->recv_q) {
+        chans_unlock();
+        return;
+    }
     target->buf = 0; /* bump heap; not returned */
     target->in_use = 0;
+    chans_unlock();
 }
 
 void jogrt_chan_close(void *chan) {
     Chan *target = (Chan *)chan;
     if (!target) panic_msg("channel is null\n");
-    if (target->closed) return;
+    chans_lock();
+    if (target->closed) {
+        chans_unlock();
+        return;
+    }
     target->closed = 1;
     while (target->recv_q) {
         Waiter *waiter = target->recv_q;
@@ -405,31 +405,55 @@ void jogrt_chan_close(void *chan) {
         side->park_waiter = 0;
         wake_coro(waiter->coro);
     }
+    chans_unlock();
 }
 
 int32_t jogrt_chan_send(void *chan, const void *elem, uint64_t size) {
     Chan *target = (Chan *)chan;
+    CoroSide *side = current_side();
     Waiter waiter;
     int ready;
     int32_t status;
     if (!target) panic_msg("channel is null\n");
     if (size != target->elem || !elem) panic_msg("channel send size does not match\n");
     if (coro_cancelled()) return OP_CANCELLED;
+    chans_lock();
     ready = poll_send(target, elem);
     if (ready >= 0) {
+        chans_unlock();
         if (ready == OP_OK) jogrt_race_release(target);
         return (int32_t)ready;
     }
     mem_set(&waiter, 0, sizeof(waiter));
+    waiter.coro = jogrt_coro_id();
+    waiter.kind = SEL_SEND;
+    waiter.chan = target;
+    waiter.select_case = -1;
     waiter.data = (void *)elem;
     waiter.size = size;
-    status = park_op(target, &waiter, SEL_SEND);
+    waiter_push(&target->send_q, &waiter);
+    side->park_chan = target;
+    side->park_waiter = &waiter;
+    side->op_status = OP_OK;
+    chans_unlock();
+    park_wait(side, &waiter);
+    chans_lock();
+    if (__atomic_load_n(&waiter.live, __ATOMIC_ACQUIRE)) {
+        waiter_unlink(target, &waiter);
+        side->op_status = OP_CANCELLED;
+    }
+    status = side->op_status;
+    if (coro_cancelled() && status == OP_OK) status = OP_CANCELLED;
+    side->park_chan = 0;
+    side->park_waiter = 0;
+    chans_unlock();
     if (status == OP_OK) jogrt_race_release(target);
     return status;
 }
 
 int32_t jogrt_chan_recv(void *chan, void *elem, uint64_t size) {
     Chan *target = (Chan *)chan;
+    CoroSide *side = current_side();
     Waiter waiter;
     int ready;
     int32_t status;
@@ -437,15 +461,36 @@ int32_t jogrt_chan_recv(void *chan, void *elem, uint64_t size) {
     if (size != target->elem || !elem) panic_msg("channel receive size does not match\n");
     mem_set(elem, 0, target->elem);
     if (coro_cancelled()) return OP_CANCELLED;
+    chans_lock();
     ready = poll_recv(target, elem);
     if (ready >= 0) {
+        chans_unlock();
         if (ready == OP_OK) jogrt_race_acquire(target);
         return (int32_t)ready;
     }
     mem_set(&waiter, 0, sizeof(waiter));
+    waiter.coro = jogrt_coro_id();
+    waiter.kind = SEL_RECV;
+    waiter.chan = target;
+    waiter.select_case = -1;
     waiter.data = elem;
     waiter.size = size;
-    status = park_op(target, &waiter, SEL_RECV);
+    waiter_push(&target->recv_q, &waiter);
+    side->park_chan = target;
+    side->park_waiter = &waiter;
+    side->op_status = OP_OK;
+    chans_unlock();
+    park_wait(side, &waiter);
+    chans_lock();
+    if (__atomic_load_n(&waiter.live, __ATOMIC_ACQUIRE)) {
+        waiter_unlink(target, &waiter);
+        side->op_status = OP_CANCELLED;
+    }
+    status = side->op_status;
+    if (coro_cancelled() && status == OP_OK) status = OP_CANCELLED;
+    side->park_chan = 0;
+    side->park_waiter = 0;
+    chans_unlock();
     if (status == OP_OK) jogrt_race_acquire(target);
     return status;
 }
@@ -454,11 +499,13 @@ int32_t jogrt_chan_recv(void *chan, void *elem, uint64_t size) {
 
 void jogrt_select_begin(void) {
     CoroSide *side = current_side();
+    chans_lock();
     side->case_count = 0;
     side->sel_chosen = -1;
     side->sel_status = OP_OK;
-    side->sel_claimed = 0;
+    __atomic_store_n(&side->sel_claimed, 0, __ATOMIC_RELEASE);
     unlink_select(side);
+    chans_unlock();
 }
 
 static int32_t select_add(int op, Chan *chan, void *data, uint64_t size, int64_t deadline_ms) {
@@ -514,6 +561,7 @@ int32_t jogrt_select_wait(void) {
     }
 
     for (;;) {
+        chans_lock();
         nready = 0;
         has_default = 0;
         closed_send = 0;
@@ -543,6 +591,8 @@ int32_t jogrt_select_wait(void) {
             /* Prefer non-default if any; else default. Random among ready. */
             int pick = ready[0];
             int nondef = 0;
+            Chan *hook_chan = 0;
+            int hook_send = 0;
             for (i = 0; i < nready; i++) {
                 if (side->cases[ready[i]].op != SEL_DEFAULT) nondef++;
             }
@@ -566,14 +616,25 @@ int32_t jogrt_select_wait(void) {
                     status = poll_recv(selected->chan, selected->data);
                     if (status < 0) status = OP_OK;
                     if (status == OP_CLOSED) status = OP_OK; /* closed recv delivers zero + ok for select body */
-                    if (status == OP_OK && selected->chan) jogrt_race_acquire(selected->chan);
+                    if (status == OP_OK && selected->chan) {
+                        hook_chan = selected->chan;
+                        hook_send = 0;
+                    }
                 } else if (selected->op == SEL_SEND) {
                     status = poll_send(selected->chan, selected->data);
                     if (status < 0) status = OP_OK;
-                    if (status == OP_OK && selected->chan) jogrt_race_release(selected->chan);
+                    if (status == OP_OK && selected->chan) {
+                        hook_chan = selected->chan;
+                        hook_send = 1;
+                    }
                 }
                 side->sel_status = status;
                 side->sel_chosen = pick;
+                chans_unlock();
+                if (hook_chan) {
+                    if (hook_send) jogrt_race_release(hook_chan);
+                    else jogrt_race_acquire(hook_chan);
+                }
                 return (int32_t)pick;
             }
         }
@@ -583,6 +644,7 @@ int32_t jogrt_select_wait(void) {
                 if (side->cases[i].op == SEL_DEFAULT) {
                     side->sel_status = OP_OK;
                     side->sel_chosen = i;
+                    chans_unlock();
                     return (int32_t)i;
                 }
             }
@@ -591,6 +653,7 @@ int32_t jogrt_select_wait(void) {
         if (closed_send && nready == 0) {
             side->sel_status = OP_CLOSED;
             side->sel_chosen = -2;
+            chans_unlock();
             return -2;
         }
 
@@ -599,13 +662,15 @@ int32_t jogrt_select_wait(void) {
                 if (side->cases[i].op == SEL_TIMEOUT) {
                     side->sel_status = OP_OK;
                     side->sel_chosen = i;
+                    chans_unlock();
                     return (int32_t)i;
                 }
             }
         }
 
-        /* Park on all chan cases. */
-        side->sel_claimed = 0;
+        /* Park on all chan cases (still under chans_lock so check+enqueue is
+           atomic with respect to peer send/recv). */
+        __atomic_store_n(&side->sel_claimed, 0, __ATOMIC_RELEASE);
         for (i = 0; i < side->case_count; i++) {
             Case *c = &side->cases[i];
             Waiter *w = &side->sel_waiters[i];
@@ -619,11 +684,12 @@ int32_t jogrt_select_wait(void) {
             w->chan = c->chan;
             waiter_push(c->op == SEL_SEND ? &c->chan->send_q : &c->chan->recv_q, w);
         }
+        chans_unlock();
 
         if (timeout_ms > 0) {
             /* Cooperative: sleep in small slices while yielding. */
             int64_t left = timeout_ms;
-            while (left > 0 && !side->sel_claimed) {
+            while (left > 0 && !__atomic_load_n(&side->sel_claimed, __ATOMIC_ACQUIRE)) {
                 int64_t slice = left > 5 ? 5 : left;
                 if (jogrt_coro_id() == 0) {
                     jogrt_sleep_ms(slice);
@@ -634,42 +700,56 @@ int32_t jogrt_select_wait(void) {
                 left -= slice;
                 if (coro_cancelled()) break;
             }
-            if (!side->sel_claimed) {
-                unlink_select(side);
-                for (i = 0; i < side->case_count; i++) {
-                    if (side->cases[i].op == SEL_TIMEOUT) {
-                        side->sel_status = OP_OK;
-                        side->sel_chosen = i;
-                        return (int32_t)i;
-                    }
-                }
-            }
         } else {
-            if (jogrt_coro_id() == 0) {
-                while (!side->sel_claimed) {
-                    if (coro_cancelled()) break;
-                    jogrt_yield();
-                }
-            } else {
-                jogrt_coro_park();
+            /* JOG-002.58: yield-spin until served; true park needs an asm
+               park-protocol fix (follow-up). */
+            while (!__atomic_load_n(&side->sel_claimed, __ATOMIC_ACQUIRE)) {
+                if (coro_cancelled()) break;
+                jogrt_yield();
             }
         }
 
-        unlink_select(side);
-        if (side->sel_claimed) {
-            /* HB in this coro after wake (claim ran on the peer). */
-            if (side->sel_chosen >= 0 && side->sel_chosen < side->case_count && side->sel_status == OP_OK) {
-                Case *c = &side->cases[side->sel_chosen];
-                if (c->op == SEL_SEND && c->chan) jogrt_race_release(c->chan);
-                else if (c->op == SEL_RECV && c->chan) jogrt_race_acquire(c->chan);
+        chans_lock();
+        if (!__atomic_load_n(&side->sel_claimed, __ATOMIC_ACQUIRE) && timeout_ms > 0) {
+            unlink_select(side);
+            for (i = 0; i < side->case_count; i++) {
+                if (side->cases[i].op == SEL_TIMEOUT) {
+                    side->sel_status = OP_OK;
+                    side->sel_chosen = i;
+                    chans_unlock();
+                    return (int32_t)i;
+                }
             }
-            return (int32_t)side->sel_chosen;
+        }
+        unlink_select(side);
+        if (__atomic_load_n(&side->sel_claimed, __ATOMIC_ACQUIRE)) {
+            int chosen = side->sel_chosen;
+            int status = side->sel_status;
+            /* HB in this coro after wake (claim ran on the peer). */
+            if (chosen >= 0 && chosen < side->case_count && status == OP_OK) {
+                Case *c = &side->cases[chosen];
+                Chan *cchan = c->chan;
+                if (c->op == SEL_SEND && cchan) {
+                    chans_unlock();
+                    jogrt_race_release(cchan);
+                    return (int32_t)chosen;
+                }
+                if (c->op == SEL_RECV && cchan) {
+                    chans_unlock();
+                    jogrt_race_acquire(cchan);
+                    return (int32_t)chosen;
+                }
+            }
+            chans_unlock();
+            return (int32_t)chosen;
         }
         if (coro_cancelled()) {
             side->sel_status = OP_CANCELLED;
             side->sel_chosen = -1;
+            chans_unlock();
             return -1;
         }
+        chans_unlock();
         /* Retry poll loop (timeout slice expired without claim, or spurious). */
     }
 }
@@ -695,49 +775,58 @@ void *jogrt_err_closed(void) {
 
 /* ---- Task ---- */
 
-int64_t jogrt_task_begin(int64_t cid) {
+int64_t jogrt_task_begin(int64_t cid, uint64_t token) {
     CoroSide *side;
     if (cid <= 0 || cid >= JOGRT_CORO_MAX) panic_msg("bad task id\n");
     side = side_of(cid);
     side->task_live = 1;
-    side->task_done = 0;
+    __atomic_store_n(&side->task_done, 0, __ATOMIC_RELAXED);
     side->result = 0;
     side->result_size = 0;
-    /* Preserve has_joiner / join_waiter if parent already called join. */
+    /* Token lands last (release): a join seeing the new token also sees the
+       cleared done/result above. */
+    __atomic_store_n(&side->task_token, token, __ATOMIC_RELEASE);
     return cid;
+}
+
+/* Parent records the token for the task it just spawned (same thread). */
+void jogrt_task_join_arm(int64_t cid, uint64_t token) {
+    if (cid <= 0 || cid >= JOGRT_CORO_MAX) panic_msg("bad task id\n");
+    side_of(cid)->join_token = token;
 }
 
 void jogrt_task_set(const void *ptr, uint64_t size) {
     CoroSide *side = current_side();
     if (!ptr || size == 0) return;
+    chans_lock();
     side->result = jogrt_alloc((int64_t)size);
-    if (!side->result) panic_msg("out of memory\n");
+    if (!side->result) {
+        chans_unlock();
+        panic_msg("out of memory\n");
+    }
     mem_cpy(side->result, ptr, size);
     side->result_size = size;
+    chans_unlock();
 }
 
 void jogrt_task_finish(void) {
     CoroSide *side = current_side();
-    side->task_done = 1;
-    if (side->has_joiner) {
-        int64_t w = side->join_waiter;
-        side->has_joiner = 0;
-        wake_coro(w);
-    }
+    __atomic_store_n(&side->task_done, 1, __ATOMIC_RELEASE);
 }
 
 void jogrt_task_join(int64_t task, void *out, uint64_t size) {
     CoroSide *target;
-    uint64_t n;
+    uint64_t n, want;
     if (task <= 0 || task >= JOGRT_CORO_MAX) panic_msg("task join is missing a task\n");
     target = side_of(task);
-    if (!target->task_done) {
-        target->join_waiter = jogrt_coro_id();
-        target->has_joiner = 1;
-        if (jogrt_coro_id() == 0) {
-            while (!target->task_done) jogrt_yield();
-        } else {
-            jogrt_coro_park();
+    want = target->join_token;
+    if (!(__atomic_load_n(&target->task_token, __ATOMIC_ACQUIRE) == want &&
+          __atomic_load_n(&target->task_done, __ATOMIC_ACQUIRE))) {
+        /* JOG-002.62: yield-spin until this spawn's token is done (a recycled
+           coro slot may carry a stale done=1/result from the previous task). */
+        while (!(__atomic_load_n(&target->task_token, __ATOMIC_ACQUIRE) == want &&
+                 __atomic_load_n(&target->task_done, __ATOMIC_ACQUIRE))) {
+            jogrt_yield();
         }
     }
     if (!out || size == 0) return;

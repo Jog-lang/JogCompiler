@@ -1,0 +1,7 @@
+// JOG-002.64: expectEq is str-only; integer args must be rejected at check,
+// not crash the test runner. Use t.expect(a == b) for integers.
+import std.testing
+
+fn bad() with (t: testing.Testing) {
+    t.expectEq(1, 1)
+}
