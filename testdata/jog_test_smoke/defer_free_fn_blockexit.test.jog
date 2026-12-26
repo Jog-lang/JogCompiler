@@ -1,0 +1,89 @@
+import std.error
+import std.testing
+
+// JOG-002.53: `defer` of a FREE-FUNCTION call at block exit. The Friction
+// (2026-12-21) reported a SIGSEGV for `var n: usize = 0; fn bump() { n += 1 };
+// fn d() { defer bump(); n = 1 }` while method-call defers worked. JOG-219
+// (2fad378) snapshot-fixed the defer frames and the free-fn form lowers
+// through the general expr path; these pin it. The deferred call runs at the
+// deferred fn's OWN exit, so the @test bodies call a helper and assert after
+// the helper returns. Names prefixed D53 to avoid clashing with sibling smoke
+// fixtures.
+
+var n: usize = 0
+
+fn bump() {
+    n += 1
+}
+
+fn d53Single() {
+    defer bump()
+    n = 1
+}
+
+fn d53Two() {
+    defer bump()
+    defer bump()
+    n = 1
+}
+
+fn d53Block() {
+    defer { bump() }
+    n = 1
+}
+
+struct D53Box {
+    count: i64
+}
+
+fn D53Box.incr() {
+    n += 1
+}
+
+var d53_box: D53Box
+
+fn d53Method() {
+    defer d53_box.incr()
+    n = 1
+}
+
+fn d53Mixed() {
+    defer bump()
+    defer d53_box.incr()
+    n = 1
+}
+
+@test
+fn d53SingleDefer() with (t: testing.Testing) {
+    n = 0
+    d53Single()
+    t.expect(n == 2)
+}
+
+@test
+fn d53TwoDeferLifo() with (t: testing.Testing) {
+    n = 0
+    d53Two()
+    t.expect(n == 3)
+}
+
+@test
+fn d53BlockDefer() with (t: testing.Testing) {
+    n = 0
+    d53Block()
+    t.expect(n == 2)
+}
+
+@test
+fn d53MethodStaysGreen() with (t: testing.Testing) {
+    n = 0
+    d53Method()
+    t.expect(n == 2)
+}
+
+@test
+fn d53MixedFreeAndMethod() with (t: testing.Testing) {
+    n = 0
+    d53Mixed()
+    t.expect(n == 3)
+}

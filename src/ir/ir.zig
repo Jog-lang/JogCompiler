@@ -3221,6 +3221,14 @@ fn inferMetaFromExpr(ctx: *Ctx, e: *ast.Expr) ?SlotMeta {
                 if (cv.is_float) return .{ .kind = .scalar, .type_name = "f64" };
                 return .{ .kind = .scalar, .type_name = "i64" };
             }
+            // JOG-002.52: `val ErrX = &global` (bare sentinel) — recover the
+            // referent's declared type so `return ErrX` builds the iface fat
+            // pair (mirrors the qualified pkg.Name path below).
+            if (ctx.addr_consts.get(n)) |gi| {
+                if (gi < ctx.globals.len and ctx.globals[gi].type_name.len > 0)
+                    return .{ .kind = .raw_ptr, .type_name = ctx.globals[gi].type_name, .elem_size = 8 };
+                return .{ .kind = .raw_ptr, .type_name = n, .elem_size = 8 };
+            }
             if (ctx.global_map.get(n)) |gi| {
                 if (gi < ctx.globals.len) {
                     if (ctx.globals[gi].is_raw_byte_ptr)
@@ -3347,6 +3355,14 @@ fn inferMetaFromExpr(ctx: *Ctx, e: *ast.Expr) ?SlotMeta {
                 return .{ .kind = .struct_ptr, .type_name = sn };
             }
             if (c.callee.* == .ident and c.args.len == 0 and c.type_args.len == 0 and ctx.structs.contains(c.callee.ident)) {
+                return .{ .kind = .struct_ptr, .type_name = c.callee.ident };
+            }
+            // JOG-002.55: `Player(Entity(id: 7), hp: 9)` lowers as a struct
+            // constructor in lowerCall — mirror the type so `var p = Player(…)`
+            // binds the struct meta and `p.id` resolves.
+            if (c.callee.* == .ident and c.type_args.len == 0 and
+                !ctx.fn_infos.contains(c.callee.ident) and ctx.structs.contains(c.callee.ident))
+            {
                 return .{ .kind = .struct_ptr, .type_name = c.callee.ident };
             }
             if (c.callee.* == .ident and std.mem.eql(u8, c.callee.ident, "alloc"))
@@ -5344,28 +5360,22 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
             allo.args[0] = sz;
             try ctx.emit(allo);
             for (sl.fields) |flit| {
-                var off: i64 = 0;
-                var found = false;
-                var fty: ?*ast.TypeExpr = null;
-                for (sd.fields) |f| {
-                    if (std.mem.eql(u8, f.name, flit.name)) {
-                        found = true;
-                        fty = f.ty;
-                        break;
-                    }
-                    off += fieldSlotSizeOf(ctx, f.ty);
-                }
-                if (!found) return error.UnknownName;
+                // JOG-002.55: resolve through embedded fields too (Structs.md);
+                // direct scan only saw top-level names, so `Player(id: 7)`
+                // failed for an `id` promoted from embedded `Entity`.
+                const hit = findFieldInStruct(ctx, tname, flit.name) orelse return error.UnknownName;
+                const off = hit.offset;
+                const fty = hit.ty;
                 const addr = try ctx.fresh();
                 const off_s = try ctx.fresh();
                 try ctx.emit(.{ .op = .iconst, .dst = off_s, .aux = off });
                 try ctx.emit(.{ .op = .add, .dst = addr, .src0 = ptr, .src1 = off_s });
-                if (fty.?.* == .array) {
+                if (fty.* == .array) {
                     // JOG-002.20: fixed-array fields are INLINE — store the literal
                     // elements at addr + i*es (upward), matching the index path and
                     // the struct layout. Not a pointer to a buffer.
                     if (flit.value.* == .array_lit) {
-                        const es = arrayElemBytes(ctx, fty.?.array.elem);
+                        const es = arrayElemBytes(ctx, fty.array.elem);
                         for (flit.value.array_lit.elems, 0..) |el, ei| {
                             const ev = try lowerExpr(ctx, el);
                             const eaddr = try ctx.fresh();
@@ -5387,14 +5397,14 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                             std.debug.print("lower TypeError struct_lit array field {s}: unsupported source\n", .{flit.name});
                             return error.TypeError;
                         };
-                        const es = arrayElemBytes(ctx, fty.?.array.elem);
-                        if (bm.kind != .array_ptr or bm.array_len != fty.?.array.len or
+                        const es = arrayElemBytes(ctx, fty.array.elem);
+                        if (bm.kind != .array_ptr or bm.array_len != fty.array.len or
                             @as(i64, @intCast(bm.elem_size)) != es)
                         {
                             std.debug.print("lower TypeError struct_lit array field {s}: source must be [N]T, same length and stride\n", .{flit.name});
                             return error.TypeError;
                         }
-                        const n: usize = @intCast(fty.?.array.len);
+                        const n: usize = @intCast(fty.array.len);
                         for (0..n) |ei| {
                             const eoff = try ctx.fresh();
                             try ctx.emit(.{ .op = .iconst, .dst = eoff, .aux = @as(i64, @intCast(ei)) * es });
@@ -5416,10 +5426,10 @@ fn lowerExpr(ctx: *Ctx, e: *ast.Expr) LowerError!u32 {
                     continue;
                 }
                 const val = try lowerExpr(ctx, flit.value);
-                const nbytes = fieldSlotSizeOf(ctx, fty.?);
+                const nbytes = fieldSlotSizeOf(ctx, fty);
                 if (nbytes > 8) {
                     try emitWordCopy(ctx, addr, val, nbytes);
-                } else if (typeExprIsStruct(ctx, fty.?)) {
+                } else if (typeExprIsStruct(ctx, fty)) {
                     // One-word struct field: inline word (JOG-002.12).
                     try emitWordCopy(ctx, addr, val, 8);
                 } else {
@@ -6672,6 +6682,28 @@ fn lowerCall(ctx: *Ctx, c: ast.Call) LowerError!u32 {
                     return try lowerFnPtrCall(ctx, fp, c.args, std.mem.eql(u8, m.type_name, "closure"));
                 }
             }
+        }
+    }
+    // JOG-002.55: `Player(Entity(id: 7), hp: 9)` parses as a generic call (the
+    // struct-lit lookahead needs `ident :` first) — build the struct literal by
+    // splicing positional embedded blocks (already struct_lit ASTs) into the
+    // named fields. findFieldInStruct resolves spliced names through the
+    // embedding, so offsets come out right even when the block is not at 0.
+    if (c.callee.* == .ident and c.type_args.len == 0 and ctx.structs.contains(c.callee.ident)) {
+        const sname = c.callee.ident;
+        if (c.args.len > 0) {
+            var fields: std.ArrayListUnmanaged(ast.StructLitField) = .{};
+            for (c.args, 0..) |a, i| {
+                if (i < c.arg_names.len and c.arg_names[i] != null) {
+                    try fields.append(ctx.a, .{ .name = c.arg_names[i].?, .value = a });
+                    continue;
+                }
+                if (a.* != .struct_lit) return error.UnknownName;
+                for (a.struct_lit.fields) |ef| try fields.append(ctx.a, ef);
+            }
+            const sl = try ctx.a.create(ast.Expr);
+            sl.* = .{ .struct_lit = .{ .type_name = sname, .fields = try fields.toOwnedSlice(ctx.a) } };
+            return try lowerExpr(ctx, sl);
         }
     }
     return error.UnknownName;

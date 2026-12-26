@@ -115,3 +115,49 @@ fn nullBoundGuard() with (t: testing.Testing) {
     val e: error? = null
     t.expect(!(e != null))
 }
+
+// JOG-002.52: a BARE sentinel ident returned (not errors.ErrNotFound, but the
+// file-local `val ErrX = &global`) must build the iface fat pair. The concrete
+// inference in return lowering must consult addr_consts, otherwise the caller
+// sees null on the failure path and identity compares break.
+struct Sentinel52 {
+    tag: u8
+}
+
+fn Sentinel52.message(): str {
+    return "bare sentinel"
+}
+
+var sentinel52_storage: Sentinel52
+
+val ErrSentinel52 = &sentinel52_storage
+
+fn bareSentinel(): error? {
+    return ErrSentinel52
+}
+
+fn bareSentinelTuple(n: i64): (i64, error?) {
+    if n < 0 {
+        return 0, ErrSentinel52
+    }
+    return n, null
+}
+
+@test
+fn bareSentinelIdent() with (t: testing.Testing) {
+    val e = bareSentinel()
+    t.expect(e != null)
+    t.expect(e == ErrSentinel52)
+    t.expectEq(e!!.message(), "bare sentinel")
+}
+
+@test
+fn bareSentinelTupleSlot() with (t: testing.Testing) {
+    val (q, e) = bareSentinelTuple(-1)
+    t.expect(q == 0)
+    t.expect(e != null)
+    t.expect(e == ErrSentinel52)
+    val (q2, e2) = bareSentinelTuple(7)
+    t.expect(q2 == 7)
+    t.expect(e2 == null)
+}
