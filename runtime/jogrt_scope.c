@@ -160,7 +160,7 @@ int64_t jogrt_scope_go(void *scope, void *fn, void *arg, void *wrap) {
     w->fn = (void (*)(void *))fn;
     w->arg = arg;
     w->scope = scope ? scope : jogrt_scope_current();
-    w->token = ++jogrt_task_seq;
+    w->token = __atomic_add_fetch(&jogrt_task_seq, 1, __ATOMIC_RELAXED);
     jogrt_scope_child_inc(w->scope);
     cid = jogrt_go((void *)jogrt_scope_trampoline, w);
     jogrt_task_join_arm(cid, w->token);

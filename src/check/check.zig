@@ -979,37 +979,42 @@ fn inferGoBlockResultTy(
     scope: *Scope,
     stmts: []ast.Stmt,
 ) CheckError!?*TypeInfo {
+    // The go body was already checked with its own block scope; mirror the
+    // body's declarations here so a return of a body-local (`val p = ...;
+    // return p`) resolves against the right scope. Scratch diags swallow dups.
+    var local = Scope{ .parent = scope, .vars = .{}, .narrowed = .{} };
+    var scratch: std.ArrayListUnmanaged(Diagnostic) = .{};
     for (stmts) |st| {
         switch (st) {
             .return_stmt => |re| {
-                if (re) |e| {
-                    // The body was already checked; scratch diags avoids dupes.
-                    var scratch: std.ArrayListUnmanaged(Diagnostic) = .{};
-                    return try checkExpr(a, types, fns, structs, methods, scope, e, &scratch);
-                }
+                if (re) |e| return try checkExpr(a, types, fns, structs, methods, &local, e, &scratch);
             },
+            .var_decl, .destructure => try checkStmt(a, types, fns, structs, methods, &local, st, &scratch),
             .if_stmt => |ifs| {
-                if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, ifs.then_block.stmts)) |t| return t;
+                if (try inferGoBlockResultTy(a, types, fns, structs, methods, &local, ifs.then_block.stmts)) |t| return t;
                 if (ifs.else_block) |eb| {
-                    if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, eb.stmts)) |t| return t;
+                    if (try inferGoBlockResultTy(a, types, fns, structs, methods, &local, eb.stmts)) |t| return t;
                 }
             },
             .while_stmt => |ws| {
-                if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, ws.body.stmts)) |t| return t;
+                if (try inferGoBlockResultTy(a, types, fns, structs, methods, &local, ws.body.stmts)) |t| return t;
             },
             .for_in_stmt => |fs| {
-                if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, fs.body.stmts)) |t| return t;
+                _ = try checkExpr(a, types, fns, structs, methods, &local, fs.iter, &scratch);
+                var inner = Scope{ .parent = &local, .vars = .{}, .narrowed = .{} };
+                if (types.get("i64")) |i64t| try inner.vars.put(a, fs.name, .{ .ty = i64t, .mutable = false });
+                if (try inferGoBlockResultTy(a, types, fns, structs, methods, &inner, fs.body.stmts)) |t| return t;
             },
             .with_stmt => |ws| {
-                if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, ws.body.stmts)) |t| return t;
+                if (try inferGoBlockResultTy(a, types, fns, structs, methods, &local, ws.body.stmts)) |t| return t;
             },
             .expr => |e| {
                 switch (e.*) {
                     .scope_block => |sb| {
-                        if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, sb.body.stmts)) |t| return t;
+                        if (try inferGoBlockResultTy(a, types, fns, structs, methods, &local, sb.body.stmts)) |t| return t;
                     },
                     .select_block => |sb| {
-                        if (try inferGoBlockResultTy(a, types, fns, structs, methods, scope, sb.body.stmts)) |t| return t;
+                        if (try inferGoBlockResultTy(a, types, fns, structs, methods, &local, sb.body.stmts)) |t| return t;
                     },
                     else => {},
                 }

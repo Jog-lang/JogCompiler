@@ -58,10 +58,8 @@ struct CoroSide {
     /* Task */
     int task_live;
     int task_done;
-    int has_joiner;
     void *result;
     uint64_t result_size;
-    int64_t join_waiter;
     /* JOG-002.62: per-spawn token. Coro slots are recycled while the old
        task_done/result linger until the child starts; joining on spawn picks
        the current token so a stale done cannot satisfy a new join. */
@@ -814,11 +812,6 @@ void jogrt_task_set(const void *ptr, uint64_t size) {
 void jogrt_task_finish(void) {
     CoroSide *side = current_side();
     __atomic_store_n(&side->task_done, 1, __ATOMIC_RELEASE);
-    if (side->has_joiner) {
-        int64_t w = side->join_waiter;
-        side->has_joiner = 0;
-        wake_coro(w);
-    }
 }
 
 void jogrt_task_join(int64_t task, void *out, uint64_t size) {
@@ -829,15 +822,12 @@ void jogrt_task_join(int64_t task, void *out, uint64_t size) {
     want = target->join_token;
     if (!(__atomic_load_n(&target->task_token, __ATOMIC_ACQUIRE) == want &&
           __atomic_load_n(&target->task_done, __ATOMIC_ACQUIRE))) {
-        target->join_waiter = jogrt_coro_id();
-        target->has_joiner = 1;
         /* JOG-002.62: yield-spin until this spawn's token is done (a recycled
            coro slot may carry a stale done=1/result from the previous task). */
         while (!(__atomic_load_n(&target->task_token, __ATOMIC_ACQUIRE) == want &&
                  __atomic_load_n(&target->task_done, __ATOMIC_ACQUIRE))) {
             jogrt_yield();
         }
-        target->has_joiner = 0;
     }
     if (!out || size == 0) return;
     n = target->result_size;

@@ -46,6 +46,27 @@ fn j262ValuedJoin() with (t: testing.Testing) {
         t.expect(b == 9)
     }
 
+    // Body-local results: the go body's own scope resolves the return type.
+    scope {
+        val task = go {
+            val local = J262Pair(a: 5, b: 6)
+            return local
+        }
+        val lp = task.join()
+        t.expect(lp.a == 5)
+        t.expect(lp.b == 6)
+    }
+
+    scope {
+        val task = go {
+            val local = (8, 10)
+            return local
+        }
+        val (la, lb) = task.join()
+        t.expect(la == 8)
+        t.expect(lb == 10)
+    }
+
     // Unit task: statement join still waits and has no value.
     var got: i64 = 0
     scope {

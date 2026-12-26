@@ -5672,12 +5672,48 @@ fn findGoReturnExpr(stmts: []ast.Stmt) ?*ast.Expr {
     return null;
 }
 
-/// JOG-002.62: child result shape for a go body (null = unit, no return value).
-fn inferGoResult(ctx: *Ctx, body: *ast.Block) ?TaskResult {
-    const re = findGoReturnExpr(body.stmts) orelse return null;
+/// JOG-002.62: find a go body's local declaration (including nested blocks)
+/// so a returned body-local resolves in the parent context too.
+fn findGoLocalInit(stmts: []ast.Stmt, name: []const u8) ?*ast.Expr {
+    for (stmts) |st| {
+        switch (st) {
+            .var_decl => |vd| {
+                if (std.mem.eql(u8, vd.name, name)) return vd.init;
+            },
+            .if_stmt => |ifs| {
+                if (findGoLocalInit(ifs.then_block.stmts, name)) |r| return r;
+                if (ifs.else_block) |eb| if (findGoLocalInit(eb.stmts, name)) |r| return r;
+            },
+            .while_stmt => |ws| {
+                if (findGoLocalInit(ws.body.stmts, name)) |r| return r;
+            },
+            .for_in_stmt => |fs| {
+                if (findGoLocalInit(fs.body.stmts, name)) |r| return r;
+            },
+            .with_stmt => |ws| {
+                if (findGoLocalInit(ws.body.stmts, name)) |r| return r;
+            },
+            .expr => |e| switch (e.*) {
+                .scope_block => |sb| if (findGoLocalInit(sb.body.stmts, name)) |r| return r,
+                .select_block => |sb| if (findGoLocalInit(sb.body.stmts, name)) |r| return r,
+                else => {},
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn inferGoResultExpr(ctx: *Ctx, re: *ast.Expr, body: *ast.Block, depth: u32) ?TaskResult {
+    if (depth > 8) return null;
     if (re.* == .tuple) {
         const n: u32 = @intCast(re.tuple.len);
         return .{ .kind = .tuple, .width = n * 8, .name = "tup" };
+    }
+    if (re.* == .ident) {
+        if (findGoLocalInit(body.stmts, re.ident)) |init| {
+            if (inferGoResultExpr(ctx, init, body, depth + 1)) |tr| return tr;
+        }
     }
     if (inferMetaFromExpr(ctx, re)) |m| {
         if (m.kind == .struct_ptr and m.type_name.len > 0 and ctx.structs.contains(m.type_name)) {
@@ -5687,6 +5723,12 @@ fn inferGoResult(ctx: *Ctx, body: *ast.Block) ?TaskResult {
         if (m.kind == .scalar and m.type_name.len > 0) return .{ .kind = .scalar, .width = 8, .name = m.type_name };
     }
     return .{ .kind = .scalar, .width = 8, .name = "i64" };
+}
+
+/// JOG-002.62: child result shape for a go body (null = unit, no return value).
+fn inferGoResult(ctx: *Ctx, body: *ast.Block) ?TaskResult {
+    const re = findGoReturnExpr(body.stmts) orelse return null;
+    return inferGoResultExpr(ctx, re, body, 0);
 }
 
 /// JOG-002.62: a handle copied between slots keeps its result shape.
