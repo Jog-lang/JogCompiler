@@ -359,9 +359,13 @@ fn runtimeLooksValid(allocator: std.mem.Allocator, rt: []const u8) !bool {
     const main_s = try std.fs.path.join(allocator, &.{ rt, "linux_x64.s" });
     defer allocator.free(main_s);
     std.fs.cwd().access(main_s, .{}) catch {
-        // Absolute / non-cwd paths: try absolute access.
-        std.fs.accessAbsolute(main_s, .{}) catch return false;
-        return true;
+        // JOG-002.60: accessAbsolute asserts isAbsolute — relative candidates
+        // (cwd "runtime"/"../runtime") must fall through to not-found.
+        if (std.fs.path.isAbsolute(main_s)) {
+            std.fs.accessAbsolute(main_s, .{}) catch return false;
+            return true;
+        }
+        return false;
     };
     return true;
 }
@@ -387,4 +391,9 @@ fn findRuntimeDir(allocator: std.mem.Allocator) ![]u8 {
 
     std.debug.print("jog: runtime/ not found (checked next to jog and cwd)\n", .{});
     std.process.exit(1);
+}
+
+test "runtimeLooksValid: relative missing path returns false, no assert (JOG-002.60)" {
+    const rt = try runtimeLooksValid(std.testing.allocator, "no_such_runtime_dir_jog00260");
+    try std.testing.expect(!rt);
 }
