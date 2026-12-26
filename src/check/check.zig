@@ -1982,7 +1982,20 @@ fn checkArgsAgainstParams(
         if (arg.* == .lambda) {
             _ = try checkLambda(a, types, fns, structs, methods, scope, arg, p.ty, diags);
         } else {
-            _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
+            const ti = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
+            // JOG-002.64: an integer scalar passed for a str/bytes param crashes
+            // lowering/runtime (expectEq(1,1) segfaulted the test runner). Gate
+            // the crash shape here; full assignability is JOG-002.67. Resolve the
+            // param type without diagnostics — unknown/generic names must not dup.
+            const param_ti: ?*TypeInfo = switch (p.ty.*) {
+                .name => |n| lookupTypeName(types, n),
+                else => null,
+            };
+            if (param_ti) |pt| {
+                if ((pt.kind == .string_ty or pt.kind == .bytes_ty) and isPrintableIntName(ti.name)) {
+                    try emitDiag(a, diags, arg, 1, 1, try std.fmt.allocPrint(a, "argument type '{s}' does not match parameter type '{s}'", .{ ti.name, pt.name }));
+                }
+            }
         }
     }
 }
