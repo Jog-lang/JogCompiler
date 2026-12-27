@@ -2589,11 +2589,13 @@ test "c-string arg satisfies a *byte extern param; str does not (JOG-002.67)" {
     var cr = try check(std.testing.allocator, &file);
     defer cr.deinit();
     try std.testing.expect(!cr.ok);
-    var found = false;
+    var matches: usize = 0;
     for (cr.diagnostics) |d| {
-        if (std.mem.indexOf(u8, d.message, "does not match parameter type") != null) found = true;
+        if (std.mem.indexOf(u8, d.message, "does not match parameter type") != null) matches += 1;
     }
-    try std.testing.expect(found);
+    // Exactly one: only the plain-str call is rejected — a regression that also
+    // rejects the valid c-string call would make this fail.
+    try std.testing.expect(matches == 1);
 }
 
 test "canAssign null to iface (JOG-002.67)" {
