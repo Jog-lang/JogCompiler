@@ -26,6 +26,7 @@ negatives=(
   "join_valued.jog|task.join() has no value"
   "expecteq_int.jog|does not match parameter type"
   "return_mismatch.jog|cannot return"
+  "arg_mismatch.jog|does not match parameter type"
 )
 
 for entry in "${negatives[@]}"; do

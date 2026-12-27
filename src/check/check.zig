@@ -1568,6 +1568,19 @@ fn checkExpr(
                     return ti;
                 }
             }
+            // Synthesized slice headers from pack params (`...T: xs` → `View_T`,
+            // parse.zig wraps the local as slice_view) — same .ptr/.len shape as
+            // str/bytes; without this `.ptr` fell through to the i64 default.
+            if (base.kind == .struct_ty and structs.get(base.name) == null and base.pointee != null) {
+                if (std.mem.eql(u8, f.name, "len")) {
+                    return types.get("usize").?;
+                }
+                if (std.mem.eql(u8, f.name, "ptr")) {
+                    const ti = try a.create(TypeInfo);
+                    ti.* = .{ .kind = .pointer, .name = "ptr", .pointee = base.pointee };
+                    return ti;
+                }
+            }
             if (base.kind == .struct_ty) {
                 if (structs.get(base.name)) |sd| {
                     if (findFieldDecl(structs, sd, f.name)) |fty| {
@@ -1803,7 +1816,14 @@ fn checkExpr(
             };
             return ti;
         },
-        .cstring => return types.get("str").?,
+        .cstring => {
+            // `c"…"` is a NUL-terminated *const c.char — a bare data pointer
+            // (IR lowers to saddr), NOT a str header. QuickRef:64, matches the
+            // `isPtrTypeExpr` extern-arg mask.
+            const ti = try a.create(TypeInfo);
+            ti.* = .{ .kind = .pointer, .name = "ptr", .pointee = types.get("byte") orelse types.get("u8") };
+            return ti;
+        },
         .range => |r| {
             _ = try checkExpr(a, types, fns, structs, methods, scope, r.start, diags);
             _ = try checkExpr(a, types, fns, structs, methods, scope, r.end, diags);
@@ -2100,18 +2120,13 @@ fn checkArgsAgainstParams(
             _ = try checkLambda(a, types, fns, structs, methods, scope, arg, p.ty, diags);
         } else {
             const ti = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
-            // JOG-002.64: an integer scalar passed for a str/bytes param crashes
-            // lowering/runtime (expectEq(1,1) segfaulted the test runner). Gate
-            // the crash shape here; full assignability is JOG-002.67. Resolve the
-            // param type without diagnostics — unknown/generic names must not dup.
-            const param_ti: ?*TypeInfo = switch (p.ty.*) {
-                .name => |n| lookupTypeName(types, n),
-                else => null,
-            };
-            if (param_ti) |pt| {
-                if ((pt.kind == .string_ty or pt.kind == .bytes_ty) and isPrintableIntName(ti.name)) {
-                    try emitDiag(a, diags, arg, 1, 1, try std.fmt.allocPrint(a, "argument type '{s}' does not match parameter type '{s}'", .{ ti.name, pt.name }));
-                }
+            // JOG-002.67: every arg/param pair goes through canAssign. This
+            // supersedes the .64 int→str/bytes crash gate (same string, so the
+            // expecteq_int smoke entry still matches). Param types resolve at
+            // decl check, so re-resolution here emits no new unknown-type diags.
+            const param_ti = try resolveTypeExpr(a, types, p.ty, diags);
+            if (!canAssign(ti, param_ti)) {
+                try emitDiag(a, diags, arg, 1, 1, try std.fmt.allocPrint(a, "argument type '{s}' does not match parameter type '{s}'", .{ ti.name, param_ti.name }));
             }
         }
     }
@@ -2174,6 +2189,8 @@ fn canAssign(from: *TypeInfo, to: *TypeInfo) bool {
     if (from.kind == .pointer and to.kind == .pointer) return true;
     // null literal → any pointer (C-nullable *T / **T; package init already allowed this)
     if (from.kind == .optional and std.mem.eql(u8, from.name, "null") and to.kind == .pointer) return true;
+    // null literal → interface param (maybeCoerceArg keeps null_lit, ir.zig:7578)
+    if (from.kind == .optional and std.mem.eql(u8, from.name, "null") and to.kind == .iface_struct) return true;
     // interface / named struct
     if (from.kind == .struct_ty and to.kind == .iface_struct) return true;
     if (from.kind == .pointer and to.kind == .iface_struct) return true;
@@ -2324,4 +2341,69 @@ test "go and lambda returns exempt from fn return gate (JOG-002.66)" {
     var cr = try check(std.testing.allocator, &file);
     defer cr.deinit();
     try std.testing.expect(cr.ok);
+}
+
+test "canAssign null to iface (JOG-002.67)" {
+    var from = TypeInfo{ .kind = .optional, .name = "null" };
+    var to = TypeInfo{ .kind = .iface_struct, .name = "Allocator" };
+    try std.testing.expect(canAssign(&from, &to));
+    var str_t = TypeInfo{ .kind = .string_ty, .name = "str" };
+    var i64_t = TypeInfo{ .kind = .i64_ty, .name = "i64", .bits = 64, .unsigned = false };
+    try std.testing.expect(!canAssign(&str_t, &i64_t));
+}
+
+test "arg coercion parity (JOG-002.67)" {
+    const parse = @import("../parse/parse.zig");
+    // Valid coercions must keep passing check: &x→iface, int literal→narrow
+    // int, null→iface. Mirrors context_iface.jog / addr_arg_iface_coerce forms.
+    const ok_src =
+        \\interface struct A {
+        \\    fn m(): i64
+        \\}
+        \\struct S {
+        \\    n: i64
+        \\}
+        \\fn *S.m(): i64 {
+        \\    return self.n
+        \\}
+        \\fn take(a: A): i64 {
+        \\    return a.m()
+        \\}
+        \\fn narrow(n: u8): u8 {
+        \\    return n
+        \\}
+        \\fn main() {
+        \\    var s = S(n: 1)
+        \\    val r1 = take(&s)
+        \\    val r2 = narrow(7)
+        \\    val r3 = take(null)
+        \\}
+        \\
+    ;
+    {
+        var file = try parse.Parser.parseFile(std.testing.allocator, ok_src);
+        defer file.deinit();
+        var cr = try check(std.testing.allocator, &file);
+        defer cr.deinit();
+        try std.testing.expect(cr.ok);
+    }
+    // Mismatches must be rejected with the existing diagnostic string.
+    const bad_src =
+        \\fn takesStr(s: str) { }
+        \\fn bad() {
+        \\    takesStr(42)
+        \\}
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, bad_src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
+    var found = false;
+    for (cr.diagnostics) |d| {
+        if (std.mem.indexOf(u8, d.message, "does not match parameter type") != null) found = true;
+    }
+    try std.testing.expect(found);
 }
