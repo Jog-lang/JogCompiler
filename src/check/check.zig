@@ -411,7 +411,7 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
         for (fd.contexts) |ctx| {
             _ = try resolveTypeExpr(a, &types, ctx.ty, &diags);
         }
-        if (fd.ret) |r| _ = try resolveTypeExpr(a, &types, r, &diags);
+        const fd_ret: ?*TypeInfo = if (fd.ret) |r| try resolveTypeExpr(a, &types, r, &diags) else null;
         for (fd.params) |p| _ = try resolveTypeExpr(a, &types, p.ty, &diags);
 
         if (std.mem.eql(u8, fd.name, "main")) {
@@ -423,7 +423,7 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
         // `@Annotation` bodies run only at expand/comptime; skip ordinary check (JOG-228).
         if (fd.body) |body| {
             if (!fd.is_annotation) {
-                try checkFunctionBody(a, &types, &fns, &structs, &methods, fd.params, fd.contexts, body, &diags, &globals_scope);
+                try checkFunctionBody(a, &types, &fns, &structs, &methods, fd.params, fd.contexts, fd_ret, body, &diags, &globals_scope);
             }
         }
         for (bound.items) |tp| _ = types.remove(tp);
@@ -458,7 +458,7 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
             }
         }
         for (md.contexts) |ctx| _ = try resolveTypeExpr(a, &types, ctx.ty, &diags);
-        if (md.ret) |r| _ = try resolveTypeExpr(a, &types, r, &diags);
+        const md_ret: ?*TypeInfo = if (md.ret) |r| try resolveTypeExpr(a, &types, r, &diags) else null;
         for (md.params) |p| _ = try resolveTypeExpr(a, &types, p.ty, &diags);
         if (md.body) |body| {
             // synthesize self param for receiver
@@ -473,7 +473,7 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
             }
             try params_with_self.append(a, .{ .name = "self", .ty = self_ty });
             for (md.params) |p| try params_with_self.append(a, p);
-            try checkFunctionBody(a, &types, &fns, &structs, &methods, try params_with_self.toOwnedSlice(a), md.contexts, body, &diags, &globals_scope);
+            try checkFunctionBody(a, &types, &fns, &structs, &methods, try params_with_self.toOwnedSlice(a), md.contexts, md_ret, body, &diags, &globals_scope);
         }
         for (bound_tp.items) |tp| _ = types.remove(tp);
     }
@@ -752,12 +752,28 @@ const Scope = struct {
     vars: std.StringHashMapUnmanaged(VarInfo),
     /// names narrowed to non-null in this scope
     narrowed: std.StringHashMapUnmanaged(void),
+    /// declared return type (JOG-002.66); stays null past a ret_boundary
+    ret_ty: ?*TypeInfo = null,
+    /// go/lambda boundary: returns inside belong to the child, not this fn
+    ret_boundary: bool = false,
 };
 
 const VarInfo = struct {
     ty: *TypeInfo,
     mutable: bool,
 };
+
+/// Nearest declared fn return type, stopping at go/lambda boundaries
+/// (their returns belong to the child task/lambda, not the enclosing fn).
+fn scopeRetTy(scope: ?*Scope) ?*TypeInfo {
+    var s = scope;
+    while (s) |sc| {
+        if (sc.ret_boundary) return sc.ret_ty;
+        if (sc.ret_ty) |t| return t;
+        s = sc.parent;
+    }
+    return null;
+}
 
 fn checkFunctionBody(
     a: std.mem.Allocator,
@@ -767,6 +783,7 @@ fn checkFunctionBody(
     methods: *std.StringHashMapUnmanaged(*ast.MethodDecl),
     params: []ast.Param,
     contexts: []ast.ContextParam,
+    ret_ty: ?*TypeInfo,
     body: *ast.Block,
     diags: *std.ArrayListUnmanaged(Diagnostic),
     package_scope: ?*Scope,
@@ -775,6 +792,7 @@ fn checkFunctionBody(
         .parent = package_scope,
         .vars = .{},
         .narrowed = .{},
+        .ret_ty = ret_ty orelse try voidType(a),
     };
     for (params) |p| {
         const ty = try resolveTypeExpr(a, types, p.ty, diags);
@@ -925,6 +943,12 @@ fn checkStmt(
                 const rt = try checkExpr(a, types, fns, structs, methods, scope, e, diags);
                 if (isJoinValueUse(e) and rt.kind == .void_ty) {
                     try emitDiag(a, diags, e, 1, 1, "task.join() has no value (child returns nothing); use it as a statement");
+                }
+                // JOG-002.66: returned value must be assignable to the declared fn return type.
+                if (scopeRetTy(scope)) |want| {
+                    if (!canAssign(rt, want)) {
+                        try emitDiag(a, diags, e, 1, 1, try std.fmt.allocPrint(a, "cannot return '{s}' from function declared '{s}'", .{ rt.name, want.name }));
+                    }
                 }
             }
         },
@@ -1388,7 +1412,15 @@ fn checkExpr(
                         if (nta == 0 and c.args.len > 0 and fd.type_params.len == 1) {
                             const te = try a.create(ast.TypeExpr);
                             const at = try checkExpr(a, types, fns, structs, methods, scope, c.args[0], diags);
-                            te.* = .{ .name = if (at.name.len > 0) at.name else "i64" };
+                            // JOG-002.72: a `*T`/`*T?` first arg infers the pointee's
+                            // name, not the pointer's display name "ptr" — otherwise
+                            // `mem.slice(self.ptr!!, n)` types as View_ptr, not View_T.
+                            var elem = at;
+                            while (elem.kind == .pointer or elem.kind == .optional) {
+                                if (elem.pointee) |p| elem = p else break;
+                            }
+                            const iname = if (elem.name.len > 0) elem.name else at.name;
+                            te.* = .{ .name = if (iname.len > 0) iname else "i64" };
                             targ_buf[0] = te;
                             nta = 1;
                         }
@@ -1445,6 +1477,10 @@ fn checkExpr(
                 const type_name = blk: {
                     if (base_t.kind == .struct_ty) break :blk base_t.name;
                     if (base_t.kind == .iface_struct) break :blk base_t.name;
+                    // str/bytes receivers: methods attach to `str` (ir.zig:7807),
+                    // layout name `__Slice_byte`; resolve so the call's return
+                    // type is real, not the default ptr (JOG-002.66).
+                    if (base_t.kind == .string_ty or base_t.kind == .bytes_ty) break :blk "str";
                     // Scalar receivers (wrappingAdd/wrappingMul etc. on i64/u64)
                     // resolve by name; other builtins just fall through to the
                     // unknown-method diag instead of the old silent *byte mistype.
@@ -1837,9 +1873,10 @@ fn checkExpr(
             return t;
         },
         .go_block => |gb| {
+            var go_scope = Scope{ .parent = scope, .vars = .{}, .narrowed = .{}, .ret_boundary = true };
             for (gb.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
             // Body sees parent locals (captures by address at lower time).
-            try checkBlock(a, types, fns, structs, methods, gb.body, diags, scope);
+            try checkBlock(a, types, fns, structs, methods, gb.body, diags, &go_scope);
             // JOG-002.62: handle carries the child's result type (void = unit).
             const ret_ty = try inferGoBlockResultTy(a, types, fns, structs, methods, scope, gb.body.stmts) orelse try voidType(a);
             const ti = try a.create(TypeInfo);
@@ -1989,11 +2026,14 @@ fn checkLambda(
         lam_expr.lambda.implicit_it = false;
     }
     const lam = lam_expr.lambda;
+    const lam_ret: ?*TypeInfo = if (lam.ret) |r| try resolveTypeExpr(a, types, r, diags) else null;
 
     var child = Scope{
         .parent = scope,
         .vars = .{},
         .narrowed = .{},
+        .ret_ty = lam_ret,
+        .ret_boundary = true,
     };
 
     // Bind params; `_` / missing types inferred from expected iface_fn when present.
@@ -2023,8 +2063,8 @@ fn checkLambda(
     }
 
     const ti = try a.create(TypeInfo);
-    const ret_ty = if (lam.ret) |r|
-        try resolveTypeExpr(a, types, r, diags)
+    const ret_ty = if (lam_ret) |lr|
+        lr
     else if (body_ty) |bt|
         bt
     else
@@ -2235,6 +2275,46 @@ test "typeInfo and typeName builtins" {
         \\    val n = typeName(ti)
         \\    if (!(n == "Box")) {
         \\        panic("bad\n")
+        \\    }
+        \\}
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(cr.ok);
+}
+
+test "return type mismatch diagnosed (JOG-002.66)" {
+    const parse = @import("../parse/parse.zig");
+    const src =
+        \\fn f(): i64 { return "s" }
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
+    var found = false;
+    for (cr.diagnostics) |d| {
+        if (std.mem.indexOf(u8, d.message, "cannot return") != null) found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "go and lambda returns exempt from fn return gate (JOG-002.66)" {
+    const parse = @import("../parse/parse.zig");
+    const src =
+        \\fn main() {
+        \\    val t = go { return 42 }
+        \\    t.join()
+        \\    val inc = (x: i64): i64 -> x + 1
+        \\    val r = inc(1)
+        \\    if r == 2 {
+        \\        print("ok\n")
         \\    }
         \\}
         \\

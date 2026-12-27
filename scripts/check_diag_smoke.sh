@@ -25,6 +25,7 @@ negatives=(
   "const_shift.jog|constant shift past bit width"
   "join_valued.jog|task.join() has no value"
   "expecteq_int.jog|does not match parameter type"
+  "return_mismatch.jog|cannot return"
 )
 
 for entry in "${negatives[@]}"; do

@@ -1,0 +1,24 @@
+// JOG-002.66: legal returns of every shape keep working under the gate.
+import std.testing
+import std.error as errors
+
+fn giveInt(): i64 { return 42 }
+fn giveExpr(): i64 = 42
+fn giveStr(): str { return "ok" }
+fn giveTuple(): (i64, i64) { return (7, 9) }
+fn giveErr(): (i64, error?) { return 0, errors.ErrNotFound }
+fn giveUnit() { return }
+
+@test
+fn returnTypes() with (t: testing.Testing) {
+    t.expect(giveInt() == 42)
+    t.expect(giveExpr() == 42)
+    t.expectEq(giveStr(), "ok")
+    val (a, b) = giveTuple()
+    t.expect(a == 7)
+    t.expect(b == 9)
+    val (n, e) = giveErr()
+    t.expect(n == 0)
+    t.expect(e != null)
+    giveUnit()
+}
