@@ -42,6 +42,10 @@ pub const TypeInfo = struct {
     unsigned: bool = true,
     /// Element types for product `(T, U, …)` (`name` is `__TupN`).
     tuple_elems: []*TypeInfo = &.{},
+    /// JOG-002.72: concrete type args of a generic struct instance
+    /// (`Box<i64>()` → [i64]); empty on the bare shared type. Lets the
+    /// method-call site substitute struct type params in the return type.
+    type_args: []*TypeInfo = &.{},
     /// Backing decl when `kind == .enum_ty` (payloads / comparability).
     enum_decl: ?*ast.EnumDecl = null,
     /// Return type of a lambda/fn value (`kind == .iface_fn`) for call typing.
@@ -699,15 +703,29 @@ fn resolveTypeExpr(
         .named_app => |na| {
             // Surface accept: resolve args; treat as named struct of mangled form.
             var buf: std.ArrayListUnmanaged(u8) = .{};
+            var applied: std.ArrayListUnmanaged(*TypeInfo) = .{};
             try buf.appendSlice(a, na.name);
             for (na.args) |arg| {
                 const at = try resolveTypeExpr(a, types, arg, diags);
+                try applied.append(a, at);
                 try buf.appendSlice(a, "__");
                 try buf.appendSlice(a, at.name);
             }
             const mangled = try buf.toOwnedSlice(a);
             if (types.get(mangled)) |t| return t;
-            if (lookupTypeName(types, na.name)) |t| return t;
+            if (lookupTypeName(types, na.name)) |t| {
+                // JOG-002.72: a generic struct type-expr (`Box<i64>` annotation, or a
+                // generic fn's `List<T>` return with T bound at the call site) carries
+                // its concrete args so later method calls substitute them. Leaf name
+                // only, so method lookup (`List.items`) and struct lookup still hit.
+                if (t.kind == .struct_ty and applied.items.len > 0) {
+                    const leaf = if (std.mem.lastIndexOfScalar(u8, na.name, '.')) |dot| na.name[dot + 1 ..] else na.name;
+                    const inst = try a.create(TypeInfo);
+                    inst.* = .{ .kind = .struct_ty, .name = leaf, .type_args = try applied.toOwnedSlice(a) };
+                    return inst;
+                }
+                return t;
+            }
             const ti = try a.create(TypeInfo);
             ti.* = .{ .kind = .struct_ty, .name = mangled };
             try types.put(a, mangled, ti);
@@ -1265,7 +1283,23 @@ fn checkExpr(
             // pointer field as `!!` on i64.
             if (c.callee.* == .ident and c.args.len == 0) {
                 if (structs.get(c.callee.ident)) |sd| {
-                    _ = sd;
+                    // JOG-002.72: a generic instance carries its concrete type args
+                    // (`Box<i64>()` → type_args=[i64]), so `xs.get()` at a call site can
+                    // substitute T in the method's return type instead of the module-global
+                    // placeholder (which would type `[]T` as View_T, rejected against []i64).
+                    if (sd.type_params.len > 0 and c.type_args.len == sd.type_params.len) {
+                        const inst = try a.create(TypeInfo);
+                        var args: std.ArrayListUnmanaged(*TypeInfo) = .{};
+                        for (c.type_args) |ta| {
+                            try args.append(a, try resolveTypeExpr(a, types, ta, diags));
+                        }
+                        inst.* = .{
+                            .kind = .struct_ty,
+                            .name = c.callee.ident,
+                            .type_args = try args.toOwnedSlice(a),
+                        };
+                        return inst;
+                    }
                     for (c.type_args) |ta| _ = try resolveTypeExpr(a, types, ta, diags);
                     if (types.get(c.callee.ident)) |t| return t;
                     const ti = try a.create(TypeInfo);
@@ -1487,6 +1521,23 @@ fn checkExpr(
                             for (c.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
                             // JOG-002.59: context-declaring fns need a provider in scope.
                             try checkCalleeContexts(a, types, fns, structs, methods, scope, fd.contexts, c.with_args, fd.name, diags, e);
+                            // JOG-002.72: pkg.fn generic calls (`mem.newSlice<T>(n)`,
+                            // `list.empty<T>()) — bind fd type params for the return type,
+                            // mirroring the ident-callee path below.
+                            if (fd.type_params.len > 0 and c.type_args.len == fd.type_params.len) {
+                                var saved: std.ArrayListUnmanaged(struct { []const u8, ?*TypeInfo }) = .{};
+                                for (fd.type_params, 0..) |tp, i| {
+                                    const prev = types.get(tp);
+                                    try saved.append(a, .{ tp, prev });
+                                    const concrete = try resolveTypeExpr(a, types, c.type_args[i], diags);
+                                    try types.put(a, tp, concrete);
+                                }
+                                const result = if (fd.ret) |r| try resolveTypeExpr(a, types, r, diags) else try voidType(a);
+                                for (saved.items) |s| {
+                                    if (s[1]) |p| try types.put(a, s[0], p) else _ = types.remove(s[0]);
+                                }
+                                return result;
+                            }
                             if (fd.ret) |r| return try resolveTypeExpr(a, types, r, diags);
                             return try voidType(a);
                         }
@@ -1525,6 +1576,21 @@ fn checkExpr(
                                 try saved_tp.append(a, .{ tp, prev });
                                 const concrete = try resolveTypeExpr(a, types, ta, diags);
                                 try types.put(a, tp, concrete);
+                            }
+                        }
+                        // JOG-002.72: substitute the struct's type params from the
+                        // receiver's concrete args (`Box<i64>().get()` → T=i64 for
+                        // md.ret `[]T`), so the call types View_i64 not View_T.
+                        const receiver_t = if (base_t.kind == .pointer) (base_t.pointee orelse base_t) else base_t;
+                        if (receiver_t.type_args.len > 0) {
+                            if (structs.get(type_name)) |sd| {
+                                if (sd.type_params.len == receiver_t.type_args.len) {
+                                    for (sd.type_params, 0..) |tp, i| {
+                                        const prev = types.get(tp);
+                                        try saved_tp.append(a, .{ tp, prev });
+                                        try types.put(a, tp, receiver_t.type_args[i]);
+                                    }
+                                }
                             }
                         }
                         try checkArgsAgainstParams(a, types, fns, structs, methods, scope, md.params, c.args, c.arg_names, diags, e);
@@ -2571,6 +2637,71 @@ test "missing context diagnosed (JOG-002.59)" {
     var found = false;
     for (cr.diagnostics) |d| {
         if (std.mem.indexOf(u8, d.message, "missing context") != null) found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "generic method return substitutes concrete type args (JOG-002.72)" {
+    const parse = @import("../parse/parse.zig");
+    // Box<i64>().get(): []T must type as View_i64, not the module-global
+    // placeholder T (which the return gate would reject against []i64).
+    const ok_src =
+        \\struct Box<T> {
+        \\    v: T
+        \\}
+        \\fn Box<T>.get(): []T {
+        \\    var z: []T
+        \\    return z
+        \\}
+        \\fn f(): []i64 {
+        \\    val xs = Box<i64>()
+        \\    return xs.get()
+        \\}
+        \\fn g(): []i64 {
+        \\    val ys: Box<i64> = Box<i64>()
+        \\    return ys.get()
+        \\}
+        \\fn make<T>(): Box<T> {
+        \\    return Box<T>()
+        \\}
+        \\fn h(): []i64 {
+        \\    val zs = make<i64>()
+        \\    return zs.get()
+        \\}
+        \\fn main() { }
+        \\
+    ;
+    {
+        var file = try parse.Parser.parseFile(std.testing.allocator, ok_src);
+        defer file.deinit();
+        var cr = try check(std.testing.allocator, &file);
+        defer cr.deinit();
+        try std.testing.expect(cr.ok);
+    }
+    // Mismatched concrete arg must still be caught against the declared return.
+    const bad_src =
+        \\struct Box<T> {
+        \\    v: T
+        \\}
+        \\fn Box<T>.get(): []T {
+        \\    var z: []T
+        \\    return z
+        \\}
+        \\fn f(): []i64 {
+        \\    val xs = Box<u8>()
+        \\    return xs.get()
+        \\}
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, bad_src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
+    var found = false;
+    for (cr.diagnostics) |d| {
+        if (std.mem.indexOf(u8, d.message, "cannot return") != null) found = true;
     }
     try std.testing.expect(found);
 }
