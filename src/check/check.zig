@@ -2253,14 +2253,7 @@ fn checkArgsAgainstParams(
             // expecteq_int smoke entry still matches). Param types resolve at
             // decl check, so re-resolution here emits no new unknown-type diags.
             const param_ti = try resolveTypeExpr(a, types, p.ty, diags);
-            // C interop: a str/bytes arg satisfies a `*byte` parameter (the str
-            // carries a byte pointer; flat_merge fixture `puts("hi")` must check
-            // clean). Kept here, not in canAssign, so assignment and return
-            // checking stay strict.
-            const str_as_byte_ptr = (ti.kind == .string_ty or ti.kind == .bytes_ty) and
-                param_ti.kind == .pointer and
-                (if (param_ti.pointee) |pt| std.mem.eql(u8, pt.name, "byte") else false);
-            if (!canAssign(ti, param_ti) and !str_as_byte_ptr) {
+            if (!canAssign(ti, param_ti)) {
                 try emitDiag(a, diags, arg, 1, 1, try std.fmt.allocPrint(a, "argument type '{s}' does not match parameter type '{s}'", .{ ti.name, param_ti.name }));
             }
         }
@@ -2571,16 +2564,21 @@ test "user print fn shadows the print builtin (JOG-002.66)" {
     try std.testing.expect(cr.ok);
 }
 
-test "str arg satisfies a *byte extern param (JOG-002.67)" {
+test "c-string arg satisfies a *byte extern param; str does not (JOG-002.67)" {
     const parse = @import("../parse/parse.zig");
-    // C interop: `puts("hi")` where puts is `extern fn puts(s: *byte): i32`
-    // must check clean (flat_merge fixture); canAssign stays strict elsewhere.
+    // C interop: `puts(c"hi")` where puts is `extern fn puts(s: *byte): i32`
+    // must check clean (flat_merge fixture uses the c-string form). A plain
+    // str arg must NOT satisfy *byte — lowering passes the {ptr,len} header
+    // as a bare data word, so the .67 arg gate keeps rejecting it.
     const src =
         \\@link("c")
         \\extern {
         \\    fn puts(s: *byte): i32
         \\}
         \\fn greet(): i32 {
+        \\    return puts(c"hi")
+        \\}
+        \\fn bad(): i32 {
         \\    return puts("hi")
         \\}
         \\fn main() { }
@@ -2590,7 +2588,12 @@ test "str arg satisfies a *byte extern param (JOG-002.67)" {
     defer file.deinit();
     var cr = try check(std.testing.allocator, &file);
     defer cr.deinit();
-    try std.testing.expect(cr.ok);
+    try std.testing.expect(!cr.ok);
+    var found = false;
+    for (cr.diagnostics) |d| {
+        if (std.mem.indexOf(u8, d.message, "does not match parameter type") != null) found = true;
+    }
+    try std.testing.expect(found);
 }
 
 test "canAssign null to iface (JOG-002.67)" {
