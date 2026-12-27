@@ -1,0 +1,11 @@
+// JOG-002.63: the context binding form is not lowered yet. It must get a
+// dedicated diagnostic, not "unknown name 'context'". The trailing
+// "unknown name 'heap'" diag is expected (the parser splits the statement).
+import std.mem
+fn g(): usize {
+    context heap = mem.heap()
+    val (b, e) = heap.alloc(8, 1)
+    heap.free(b)
+    return b.len
+}
+fn main() { }

@@ -1,0 +1,6 @@
+// JOG-002.59: calling a with-declaring fn without a provider in scope must
+// fail at check, not UnknownName at build. Applies to main and any caller.
+import std.mem
+fn needs() with (a: mem.Allocator) { }
+fn badCaller() { needs() }
+fn main() { needs() }

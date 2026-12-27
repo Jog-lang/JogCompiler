@@ -25,6 +25,13 @@ negatives=(
   "const_shift.jog|constant shift past bit width"
   "join_valued.jog|task.join() has no value"
   "expecteq_int.jog|does not match parameter type"
+  "return_mismatch.jog|cannot return"
+  "arg_mismatch.jog|does not match parameter type"
+  "context_missing.jog|missing context"
+  "context_binding.jog|context bindings are not supported yet"
+  "when_wildcard.jog|wildcard _ arms"
+  "when_nonenum.jog|when requires an enum subject"
+  "when_unknown_variant.jog|unknown variant"
 )
 
 for entry in "${negatives[@]}"; do

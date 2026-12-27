@@ -3,6 +3,6 @@ extern {
 }
 
 fn main(): i64 {
-    puts("hello from libc puts\0")
+    puts(c"hello from libc puts")
     return 0
 }

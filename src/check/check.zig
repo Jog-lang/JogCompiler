@@ -42,6 +42,10 @@ pub const TypeInfo = struct {
     unsigned: bool = true,
     /// Element types for product `(T, U, …)` (`name` is `__TupN`).
     tuple_elems: []*TypeInfo = &.{},
+    /// JOG-002.72: concrete type args of a generic struct instance
+    /// (`Box<i64>()` → [i64]); empty on the bare shared type. Lets the
+    /// method-call site substitute struct type params in the return type.
+    type_args: []*TypeInfo = &.{},
     /// Backing decl when `kind == .enum_ty` (payloads / comparability).
     enum_decl: ?*ast.EnumDecl = null,
     /// Return type of a lambda/fn value (`kind == .iface_fn`) for call typing.
@@ -411,7 +415,7 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
         for (fd.contexts) |ctx| {
             _ = try resolveTypeExpr(a, &types, ctx.ty, &diags);
         }
-        if (fd.ret) |r| _ = try resolveTypeExpr(a, &types, r, &diags);
+        const fd_ret: ?*TypeInfo = if (fd.ret) |r| try resolveTypeExpr(a, &types, r, &diags) else null;
         for (fd.params) |p| _ = try resolveTypeExpr(a, &types, p.ty, &diags);
 
         if (std.mem.eql(u8, fd.name, "main")) {
@@ -423,7 +427,7 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
         // `@Annotation` bodies run only at expand/comptime; skip ordinary check (JOG-228).
         if (fd.body) |body| {
             if (!fd.is_annotation) {
-                try checkFunctionBody(a, &types, &fns, &structs, &methods, fd.params, fd.contexts, body, &diags, &globals_scope);
+                try checkFunctionBody(a, &types, &fns, &structs, &methods, fd.params, fd.contexts, fd_ret, body, &diags, &globals_scope);
             }
         }
         for (bound.items) |tp| _ = types.remove(tp);
@@ -458,7 +462,7 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
             }
         }
         for (md.contexts) |ctx| _ = try resolveTypeExpr(a, &types, ctx.ty, &diags);
-        if (md.ret) |r| _ = try resolveTypeExpr(a, &types, r, &diags);
+        const md_ret: ?*TypeInfo = if (md.ret) |r| try resolveTypeExpr(a, &types, r, &diags) else null;
         for (md.params) |p| _ = try resolveTypeExpr(a, &types, p.ty, &diags);
         if (md.body) |body| {
             // synthesize self param for receiver
@@ -473,7 +477,7 @@ pub fn check(parent: std.mem.Allocator, file: *const ast.File) CheckError!CheckR
             }
             try params_with_self.append(a, .{ .name = "self", .ty = self_ty });
             for (md.params) |p| try params_with_self.append(a, p);
-            try checkFunctionBody(a, &types, &fns, &structs, &methods, try params_with_self.toOwnedSlice(a), md.contexts, body, &diags, &globals_scope);
+            try checkFunctionBody(a, &types, &fns, &structs, &methods, try params_with_self.toOwnedSlice(a), md.contexts, md_ret, body, &diags, &globals_scope);
         }
         for (bound_tp.items) |tp| _ = types.remove(tp);
     }
@@ -699,15 +703,29 @@ fn resolveTypeExpr(
         .named_app => |na| {
             // Surface accept: resolve args; treat as named struct of mangled form.
             var buf: std.ArrayListUnmanaged(u8) = .{};
+            var applied: std.ArrayListUnmanaged(*TypeInfo) = .{};
             try buf.appendSlice(a, na.name);
             for (na.args) |arg| {
                 const at = try resolveTypeExpr(a, types, arg, diags);
+                try applied.append(a, at);
                 try buf.appendSlice(a, "__");
                 try buf.appendSlice(a, at.name);
             }
             const mangled = try buf.toOwnedSlice(a);
             if (types.get(mangled)) |t| return t;
-            if (lookupTypeName(types, na.name)) |t| return t;
+            if (lookupTypeName(types, na.name)) |t| {
+                // JOG-002.72: a generic struct type-expr (`Box<i64>` annotation, or a
+                // generic fn's `List<T>` return with T bound at the call site) carries
+                // its concrete args so later method calls substitute them. Leaf name
+                // only, so method lookup (`List.items`) and struct lookup still hit.
+                if (t.kind == .struct_ty and applied.items.len > 0) {
+                    const leaf = if (std.mem.lastIndexOfScalar(u8, na.name, '.')) |dot| na.name[dot + 1 ..] else na.name;
+                    const inst = try a.create(TypeInfo);
+                    inst.* = .{ .kind = .struct_ty, .name = leaf, .type_args = try applied.toOwnedSlice(a) };
+                    return inst;
+                }
+                return t;
+            }
             const ti = try a.create(TypeInfo);
             ti.* = .{ .kind = .struct_ty, .name = mangled };
             try types.put(a, mangled, ti);
@@ -734,9 +752,13 @@ fn resolveTypeExpr(
             };
             return ti;
         },
-        .iface_fn => {
+        .iface_fn => |ift| {
+            // Carry the declared return type so calling a fn-value (`f(x)`)
+            // types as its ret, not void (JOG-002.66 exposed the drop:
+            // `apply(5, double)`'s `return f(x)` was void vs declared i64).
+            const ret_ty = if (ift.ret) |r| try resolveTypeExpr(a, types, r, diags) else null;
             const ti = try a.create(TypeInfo);
-            ti.* = .{ .kind = .iface_fn, .name = "iface_fn" };
+            ti.* = .{ .kind = .iface_fn, .name = "iface_fn", .fn_ret = ret_ty };
             return ti;
         },
         .bad => {
@@ -752,12 +774,30 @@ const Scope = struct {
     vars: std.StringHashMapUnmanaged(VarInfo),
     /// names narrowed to non-null in this scope
     narrowed: std.StringHashMapUnmanaged(void),
+    /// declared return type (JOG-002.66); stays null past a ret_boundary
+    ret_ty: ?*TypeInfo = null,
+    /// go/lambda boundary: returns inside belong to the child, not this fn
+    ret_boundary: bool = false,
+    /// in-scope context providers (JOG-002.59): fn contexts + with values
+    providers: std.ArrayListUnmanaged(*TypeInfo) = .{},
 };
 
 const VarInfo = struct {
     ty: *TypeInfo,
     mutable: bool,
 };
+
+/// Nearest declared fn return type, stopping at go/lambda boundaries
+/// (their returns belong to the child task/lambda, not the enclosing fn).
+fn scopeRetTy(scope: ?*Scope) ?*TypeInfo {
+    var s = scope;
+    while (s) |sc| {
+        if (sc.ret_boundary) return sc.ret_ty;
+        if (sc.ret_ty) |t| return t;
+        s = sc.parent;
+    }
+    return null;
+}
 
 fn checkFunctionBody(
     a: std.mem.Allocator,
@@ -767,6 +807,7 @@ fn checkFunctionBody(
     methods: *std.StringHashMapUnmanaged(*ast.MethodDecl),
     params: []ast.Param,
     contexts: []ast.ContextParam,
+    ret_ty: ?*TypeInfo,
     body: *ast.Block,
     diags: *std.ArrayListUnmanaged(Diagnostic),
     package_scope: ?*Scope,
@@ -775,6 +816,7 @@ fn checkFunctionBody(
         .parent = package_scope,
         .vars = .{},
         .narrowed = .{},
+        .ret_ty = ret_ty orelse try voidType(a),
     };
     for (params) |p| {
         const ty = try resolveTypeExpr(a, types, p.ty, diags);
@@ -782,6 +824,8 @@ fn checkFunctionBody(
     }
     for (contexts) |ctx| {
         const ty = try resolveTypeExpr(a, types, ctx.ty, diags);
+        // JOG-002.59: fn contexts are providers for every call in the body.
+        try scope.providers.append(a, ty);
         if (ctx.name) |n| {
             try scope.vars.put(a, n, .{ .ty = ty, .mutable = false });
         }
@@ -926,6 +970,12 @@ fn checkStmt(
                 if (isJoinValueUse(e) and rt.kind == .void_ty) {
                     try emitDiag(a, diags, e, 1, 1, "task.join() has no value (child returns nothing); use it as a statement");
                 }
+                // JOG-002.66: returned value must be assignable to the declared fn return type.
+                if (scopeRetTy(scope)) |want| {
+                    if (!canAssign(rt, want)) {
+                        try emitDiag(a, diags, e, 1, 1, try std.fmt.allocPrint(a, "cannot return '{s}' from function declared '{s}'", .{ rt.name, want.name }));
+                    }
+                }
             }
         },
         .if_stmt => |ifs| {
@@ -946,8 +996,13 @@ fn checkStmt(
         },
         .break_stmt, .continue_stmt => {},
         .with_stmt => |ws| {
-            for (ws.values) |v| _ = try checkExpr(a, types, fns, structs, methods, scope, v, diags);
-            try checkBlock(a, types, fns, structs, methods, ws.body, diags, scope);
+            // JOG-002.59: with values are providers for the body (child scope).
+            var with_scope = Scope{ .parent = scope, .vars = .{}, .narrowed = .{} };
+            for (ws.values) |v| {
+                const vt = try checkExpr(a, types, fns, structs, methods, scope, v, diags);
+                try with_scope.providers.append(a, vt);
+            }
+            try checkBlock(a, types, fns, structs, methods, ws.body, diags, &with_scope);
         },
         .defer_stmt => |ds| {
             switch (ds) {
@@ -1083,6 +1138,13 @@ fn checkExpr(
                 return ti;
             }
             if (types.get(name)) |t| return t;
+            if (std.mem.eql(u8, name, "context")) {
+                // `context name = value` is spec-reserved but not lowered yet.
+                // Dedicated diagnostic instead of "unknown name 'context'"
+                // (Friction 2026-12-21 / QuickRef: context keyword).
+                try emitDiag(a, diags, e, 1, 1, "context bindings are not supported yet (JOG-002.63); use with (value) { ... }");
+                return try voidType(a);
+            }
             try emitDiag(a, diags, e, 1, 1, try std.fmt.allocPrint(a, "unknown name '{s}'", .{name}));
             return try voidType(a);
         },
@@ -1170,6 +1232,15 @@ fn checkExpr(
             if (b.op == .lt or b.op == .gt or b.op == .lte or b.op == .gte or b.op == .and_op or b.op == .or_op)
                 return types.get("bool").?;
             // arithmetic / bitwise: allow widen
+            // `?:` unwraps: the result is the optional's pointee (i64? ?: 0 →
+            // i64), else the left. The .66 return gate exposed orZero's `= v ?: 0`
+            // typing opt against declared i64.
+            if (b.op == .coalesce) {
+                if (l.kind == .optional) {
+                    if (l.pointee) |p| return p;
+                }
+                return l;
+            }
             return l;
         },
         .unary => |u| {
@@ -1194,9 +1265,13 @@ fn checkExpr(
             return t;
         },
         .call => |c| {
-            if (c.callee.* == .ident and std.mem.eql(u8, c.callee.ident, "print")) {
+            if (c.callee.* == .ident and std.mem.eql(u8, c.callee.ident, "print") and fns.get(c.callee.ident) == null) {
                 // JOG-002.39: builtin print takes exactly one argument — check
                 // rejects the multi-arg form that lowering would TooManyArgs.
+                // Only when no user `fn print` shadows it: std/io declares
+                // `fn print(text: str): error?`, so with std.io in scope the
+                // call is the fn path and types error?, not void (the .66 return
+                // gate must not reject `return print("\n")` in println).
                 if (c.args.len != 1) {
                     try emitDiag(a, diags, e, 1, 1, "print takes exactly one argument");
                 }
@@ -1225,7 +1300,23 @@ fn checkExpr(
             // pointer field as `!!` on i64.
             if (c.callee.* == .ident and c.args.len == 0) {
                 if (structs.get(c.callee.ident)) |sd| {
-                    _ = sd;
+                    // JOG-002.72: a generic instance carries its concrete type args
+                    // (`Box<i64>()` → type_args=[i64]), so `xs.get()` at a call site can
+                    // substitute T in the method's return type instead of the module-global
+                    // placeholder (which would type `[]T` as View_T, rejected against []i64).
+                    if (sd.type_params.len > 0 and c.type_args.len == sd.type_params.len) {
+                        const inst = try a.create(TypeInfo);
+                        var args: std.ArrayListUnmanaged(*TypeInfo) = .{};
+                        for (c.type_args) |ta| {
+                            try args.append(a, try resolveTypeExpr(a, types, ta, diags));
+                        }
+                        inst.* = .{
+                            .kind = .struct_ty,
+                            .name = c.callee.ident,
+                            .type_args = try args.toOwnedSlice(a),
+                        };
+                        return inst;
+                    }
                     for (c.type_args) |ta| _ = try resolveTypeExpr(a, types, ta, diags);
                     if (types.get(c.callee.ident)) |t| return t;
                     const ti = try a.create(TypeInfo);
@@ -1371,6 +1462,38 @@ fn checkExpr(
             }
             if (c.callee.* == .ident) {
                 if (fns.get(c.callee.ident)) |fd| {
+                    // Bind type params BEFORE checking args: the .67 arg gate
+                    // re-resolves param exprs (`T`, `*T`) against the slot here,
+                    // which the decl-time pass removed — `maxOf(3, 7)` tripped
+                    // "unknown type 'T'". Mirrors the method path's order.
+                    var targ_buf: [4]*ast.TypeExpr = undefined;
+                    var nta: usize = c.type_args.len;
+                    if (nta == 0 and c.args.len > 0 and fd.type_params.len == 1) {
+                        const te = try a.create(ast.TypeExpr);
+                        const at = try checkExpr(a, types, fns, structs, methods, scope, c.args[0], diags);
+                        // JOG-002.72: a `*T`/`*T?` first arg infers the pointee's
+                        // name, not the pointer's display name "ptr" — otherwise
+                        // `mem.slice(self.ptr!!, n)` types as View_ptr, not View_T.
+                        var elem = at;
+                        while (elem.kind == .pointer or elem.kind == .optional) {
+                            if (elem.pointee) |p| elem = p else break;
+                        }
+                        const iname = if (elem.name.len > 0) elem.name else at.name;
+                        te.* = .{ .name = if (iname.len > 0) iname else "i64" };
+                        targ_buf[0] = te;
+                        nta = 1;
+                    }
+                    var saved: std.ArrayListUnmanaged(struct { []const u8, ?*TypeInfo }) = .{};
+                    if (fd.type_params.len > 0 and nta == fd.type_params.len) {
+                        var i: usize = 0;
+                        while (i < nta) : (i += 1) {
+                            const ta = if (c.type_args.len > 0) c.type_args[i] else targ_buf[i];
+                            const prev = types.get(fd.type_params[i]);
+                            try saved.append(a, .{ fd.type_params[i], prev });
+                            const concrete = try resolveTypeExpr(a, types, ta, diags);
+                            try types.put(a, fd.type_params[i], concrete);
+                        }
+                    }
                     // Flattened import merge can leave one same-named fn in `fns`
                     // (`mem.slice` vs `text.slice`). Skip arity expand when the
                     // looked-up decl clearly cannot match this call.
@@ -1380,37 +1503,14 @@ fn checkExpr(
                         for (c.args) |arg| _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
                     }
                     for (c.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
+                    // JOG-002.59: context-declaring fns need a provider in scope.
+                    try checkCalleeContexts(a, types, fns, structs, methods, scope, fd.contexts, c.with_args, fd.name, diags, e);
                     for (c.type_args) |ta| _ = try resolveTypeExpr(a, types, ta, diags);
-                    if (fd.type_params.len > 0) {
-                        // Explicit type args, or infer from first arg (int → i64).
-                        var targ_buf: [4]*ast.TypeExpr = undefined;
-                        var nta: usize = c.type_args.len;
-                        if (nta == 0 and c.args.len > 0 and fd.type_params.len == 1) {
-                            const te = try a.create(ast.TypeExpr);
-                            const at = try checkExpr(a, types, fns, structs, methods, scope, c.args[0], diags);
-                            te.* = .{ .name = if (at.name.len > 0) at.name else "i64" };
-                            targ_buf[0] = te;
-                            nta = 1;
-                        }
-                        if (nta == fd.type_params.len) {
-                            var saved: std.ArrayListUnmanaged(struct { []const u8, ?*TypeInfo }) = .{};
-                            var i: usize = 0;
-                            while (i < nta) : (i += 1) {
-                                const ta = if (c.type_args.len > 0) c.type_args[i] else targ_buf[i];
-                                const prev = types.get(fd.type_params[i]);
-                                try saved.append(a, .{ fd.type_params[i], prev });
-                                const concrete = try resolveTypeExpr(a, types, ta, diags);
-                                try types.put(a, fd.type_params[i], concrete);
-                            }
-                            const result = if (fd.ret) |r| try resolveTypeExpr(a, types, r, diags) else try voidType(a);
-                            for (saved.items) |s| {
-                                if (s[1]) |p| try types.put(a, s[0], p) else _ = types.remove(s[0]);
-                            }
-                            return result;
-                        }
+                    const result = if (fd.ret) |r| try resolveTypeExpr(a, types, r, diags) else try voidType(a);
+                    for (saved.items) |s| {
+                        if (s[1]) |p| try types.put(a, s[0], p) else _ = types.remove(s[0]);
                     }
-                    if (fd.ret) |r| return try resolveTypeExpr(a, types, r, diags);
-                    return try voidType(a);
+                    return result;
                 }
                 if (lookupVar(scope, c.callee.ident)) |v| {
                     // Lambda/fn-value callee (`val f = (x) -> …; f(5)`): the call
@@ -1435,6 +1535,25 @@ fn checkExpr(
                                 for (c.args) |arg| _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
                             }
                             for (c.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
+                            // JOG-002.59: context-declaring fns need a provider in scope.
+                            try checkCalleeContexts(a, types, fns, structs, methods, scope, fd.contexts, c.with_args, fd.name, diags, e);
+                            // JOG-002.72: pkg.fn generic calls (`mem.newSlice<T>(n)`,
+                            // `list.empty<T>()) — bind fd type params for the return type,
+                            // mirroring the ident-callee path below.
+                            if (fd.type_params.len > 0 and c.type_args.len == fd.type_params.len) {
+                                var saved: std.ArrayListUnmanaged(struct { []const u8, ?*TypeInfo }) = .{};
+                                for (fd.type_params, 0..) |tp, i| {
+                                    const prev = types.get(tp);
+                                    try saved.append(a, .{ tp, prev });
+                                    const concrete = try resolveTypeExpr(a, types, c.type_args[i], diags);
+                                    try types.put(a, tp, concrete);
+                                }
+                                const result = if (fd.ret) |r| try resolveTypeExpr(a, types, r, diags) else try voidType(a);
+                                for (saved.items) |s| {
+                                    if (s[1]) |p| try types.put(a, s[0], p) else _ = types.remove(s[0]);
+                                }
+                                return result;
+                            }
                             if (fd.ret) |r| return try resolveTypeExpr(a, types, r, diags);
                             return try voidType(a);
                         }
@@ -1445,6 +1564,10 @@ fn checkExpr(
                 const type_name = blk: {
                     if (base_t.kind == .struct_ty) break :blk base_t.name;
                     if (base_t.kind == .iface_struct) break :blk base_t.name;
+                    // str/bytes receivers: methods attach to `str` (ir.zig:7807),
+                    // layout name `__Slice_byte`; resolve so the call's return
+                    // type is real, not the default ptr (JOG-002.66).
+                    if (base_t.kind == .string_ty or base_t.kind == .bytes_ty) break :blk "str";
                     // Scalar receivers (wrappingAdd/wrappingMul etc. on i64/u64)
                     // resolve by name; other builtins just fall through to the
                     // unknown-method diag instead of the old silent *byte mistype.
@@ -1471,7 +1594,24 @@ fn checkExpr(
                                 try types.put(a, tp, concrete);
                             }
                         }
+                        // JOG-002.72: substitute the struct's type params from the
+                        // receiver's concrete args (`Box<i64>().get()` → T=i64 for
+                        // md.ret `[]T`), so the call types View_i64 not View_T.
+                        const receiver_t = if (base_t.kind == .pointer) (base_t.pointee orelse base_t) else base_t;
+                        if (receiver_t.type_args.len > 0) {
+                            if (structs.get(type_name)) |sd| {
+                                if (sd.type_params.len == receiver_t.type_args.len) {
+                                    for (sd.type_params, 0..) |tp, i| {
+                                        const prev = types.get(tp);
+                                        try saved_tp.append(a, .{ tp, prev });
+                                        try types.put(a, tp, receiver_t.type_args[i]);
+                                    }
+                                }
+                            }
+                        }
                         try checkArgsAgainstParams(a, types, fns, structs, methods, scope, md.params, c.args, c.arg_names, diags, e);
+                        // JOG-002.59: context-declaring methods need a provider in scope.
+                        try checkCalleeContexts(a, types, fns, structs, methods, scope, md.contexts, c.with_args, c.callee.field.name, diags, e);
                         const result = if (md.ret) |r|
                             try resolveTypeExpr(a, types, r, diags)
                         else
@@ -1532,6 +1672,19 @@ fn checkExpr(
                     return ti;
                 }
             }
+            // Synthesized slice headers from pack params (`...T: xs` → `View_T`,
+            // parse.zig wraps the local as slice_view) — same .ptr/.len shape as
+            // str/bytes; without this `.ptr` fell through to the i64 default.
+            if (base.kind == .struct_ty and structs.get(base.name) == null and base.pointee != null) {
+                if (std.mem.eql(u8, f.name, "len")) {
+                    return types.get("usize").?;
+                }
+                if (std.mem.eql(u8, f.name, "ptr")) {
+                    const ti = try a.create(TypeInfo);
+                    ti.* = .{ .kind = .pointer, .name = "ptr", .pointee = base.pointee };
+                    return ti;
+                }
+            }
             if (base.kind == .struct_ty) {
                 if (structs.get(base.name)) |sd| {
                     if (findFieldDecl(structs, sd, f.name)) |fty| {
@@ -1558,8 +1711,27 @@ fn checkExpr(
         },
         .when_expr => |w| {
             const scrut_t = try checkExpr(a, types, fns, structs, methods, scope, w.scrutinee, diags);
+            // JOG-002.61: only enum subjects are lowered in this version.
+            if (scrut_t.kind != .enum_ty) {
+                try emitDiag(a, diags, e, 1, 1, "when requires an enum subject in this version (JOG-002.61)");
+            }
             var result: ?*TypeInfo = null;
             for (w.arms) |arm| {
+                // JOG-002.61: `_` arms parse but fail lowering (UnknownName);
+                // unknown variant patterns pass check but never bind/match.
+                if (std.mem.eql(u8, arm.pattern, "_")) {
+                    try emitDiag(a, diags, e, 1, 1, "wildcard _ arms are not supported yet (JOG-002.61); use else");
+                } else if (scrut_t.kind == .enum_ty) {
+                    var known = false;
+                    if (scrut_t.enum_decl) |ed| {
+                        for (ed.variants) |v| {
+                            if (std.mem.eql(u8, v.name, arm.pattern)) known = true;
+                        }
+                    } else known = true; // tag-only/unknown enum decl: stay lenient (mirrors enumIsComparable)
+                    if (!known) {
+                        try emitDiag(a, diags, e, 1, 1, try std.fmt.allocPrint(a, "unknown variant '{s}' for enum '{s}'", .{ arm.pattern, scrut_t.name }));
+                    }
+                }
                 // Bind payload locals for this arm (positional).
                 var arm_scope = Scope{
                     .parent = scope,
@@ -1767,7 +1939,14 @@ fn checkExpr(
             };
             return ti;
         },
-        .cstring => return types.get("str").?,
+        .cstring => {
+            // `c"…"` is a NUL-terminated *const c.char — a bare data pointer
+            // (IR lowers to saddr), NOT a str header. QuickRef:64, matches the
+            // `isPtrTypeExpr` extern-arg mask.
+            const ti = try a.create(TypeInfo);
+            ti.* = .{ .kind = .pointer, .name = "ptr", .pointee = types.get("byte") orelse types.get("u8") };
+            return ti;
+        },
         .range => |r| {
             _ = try checkExpr(a, types, fns, structs, methods, scope, r.start, diags);
             _ = try checkExpr(a, types, fns, structs, methods, scope, r.end, diags);
@@ -1837,9 +2016,15 @@ fn checkExpr(
             return t;
         },
         .go_block => |gb| {
-            for (gb.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
+            var go_scope = Scope{ .parent = scope, .vars = .{}, .narrowed = .{}, .ret_boundary = true };
+            // JOG-002.59: go with_args are providers for the child body, checked
+            // in the PARENT scope (they are values from outside the go).
+            for (gb.with_args) |w| {
+                const wt = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
+                try go_scope.providers.append(a, wt);
+            }
             // Body sees parent locals (captures by address at lower time).
-            try checkBlock(a, types, fns, structs, methods, gb.body, diags, scope);
+            try checkBlock(a, types, fns, structs, methods, gb.body, diags, &go_scope);
             // JOG-002.62: handle carries the child's result type (void = unit).
             const ret_ty = try inferGoBlockResultTy(a, types, fns, structs, methods, scope, gb.body.stmts) orelse try voidType(a);
             const ti = try a.create(TypeInfo);
@@ -1989,11 +2174,14 @@ fn checkLambda(
         lam_expr.lambda.implicit_it = false;
     }
     const lam = lam_expr.lambda;
+    const lam_ret: ?*TypeInfo = if (lam.ret) |r| try resolveTypeExpr(a, types, r, diags) else null;
 
     var child = Scope{
         .parent = scope,
         .vars = .{},
         .narrowed = .{},
+        .ret_ty = lam_ret,
+        .ret_boundary = true,
     };
 
     // Bind params; `_` / missing types inferred from expected iface_fn when present.
@@ -2023,8 +2211,8 @@ fn checkLambda(
     }
 
     const ti = try a.create(TypeInfo);
-    const ret_ty = if (lam.ret) |r|
-        try resolveTypeExpr(a, types, r, diags)
+    const ret_ty = if (lam_ret) |lr|
+        lr
     else if (body_ty) |bt|
         bt
     else
@@ -2060,19 +2248,68 @@ fn checkArgsAgainstParams(
             _ = try checkLambda(a, types, fns, structs, methods, scope, arg, p.ty, diags);
         } else {
             const ti = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
-            // JOG-002.64: an integer scalar passed for a str/bytes param crashes
-            // lowering/runtime (expectEq(1,1) segfaulted the test runner). Gate
-            // the crash shape here; full assignability is JOG-002.67. Resolve the
-            // param type without diagnostics — unknown/generic names must not dup.
-            const param_ti: ?*TypeInfo = switch (p.ty.*) {
-                .name => |n| lookupTypeName(types, n),
-                else => null,
-            };
-            if (param_ti) |pt| {
-                if ((pt.kind == .string_ty or pt.kind == .bytes_ty) and isPrintableIntName(ti.name)) {
-                    try emitDiag(a, diags, arg, 1, 1, try std.fmt.allocPrint(a, "argument type '{s}' does not match parameter type '{s}'", .{ ti.name, pt.name }));
-                }
+            // JOG-002.67: every arg/param pair goes through canAssign. This
+            // supersedes the .64 int→str/bytes crash gate (same string, so the
+            // expecteq_int smoke entry still matches). Param types resolve at
+            // decl check, so re-resolution here emits no new unknown-type diags.
+            const param_ti = try resolveTypeExpr(a, types, p.ty, diags);
+            if (!canAssign(ti, param_ti)) {
+                try emitDiag(a, diags, arg, 1, 1, try std.fmt.allocPrint(a, "argument type '{s}' does not match parameter type '{s}'", .{ ti.name, param_ti.name }));
             }
+        }
+    }
+}
+
+/// JOG-002.59: every context-declaring callee must have a provider in scope
+/// (call-site with args first, then fn/with/go providers walking outward).
+/// Mirrors lowering's findAmbient/resolve-contexts: without a provider the
+/// build fails UnknownName — this moves that to check with a clear message.
+fn checkCalleeContexts(
+    a: std.mem.Allocator,
+    types: *std.StringHashMapUnmanaged(*TypeInfo),
+    fns: *std.StringHashMapUnmanaged(*ast.FnDecl),
+    structs: *std.StringHashMapUnmanaged(*ast.StructDecl),
+    methods: *std.StringHashMapUnmanaged(*ast.MethodDecl),
+    scope: *Scope,
+    callee_contexts: []ast.ContextParam,
+    with_args: []*ast.Expr,
+    fn_name: []const u8,
+    diags: *std.ArrayListUnmanaged(Diagnostic),
+    at: *ast.Expr,
+) CheckError!void {
+    if (callee_contexts.len == 0) return;
+    // Re-check the with args into a scratch list so duplicate diagnostics from
+    // the earlier pass don't double-print; we only need their TypeInfos.
+    var call_providers: std.ArrayListUnmanaged(*TypeInfo) = .{};
+    var scratch: std.ArrayListUnmanaged(Diagnostic) = .{};
+    for (with_args) |w| {
+        const wt = try checkExpr(a, types, fns, structs, methods, scope, w, &scratch);
+        try call_providers.append(a, wt);
+    }
+    for (callee_contexts) |cp| {
+        const want = try resolveTypeExpr(a, types, cp.ty, diags);
+        var found = false;
+        for (call_providers.items) |p| {
+            if (canAssign(p, want)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            var s: ?*Scope = scope;
+            while (s) |sc| {
+                for (sc.providers.items) |p| {
+                    if (canAssign(p, want)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) break;
+                s = sc.parent;
+            }
+        }
+        if (!found) {
+            try emitDiag(a, diags, at, 1, 1, try std.fmt.allocPrint(a, "missing context '{s}' for call to '{s}'; add a with (...) provider", .{ want.name, fn_name }));
         }
     }
 }
@@ -2134,6 +2371,8 @@ fn canAssign(from: *TypeInfo, to: *TypeInfo) bool {
     if (from.kind == .pointer and to.kind == .pointer) return true;
     // null literal → any pointer (C-nullable *T / **T; package init already allowed this)
     if (from.kind == .optional and std.mem.eql(u8, from.name, "null") and to.kind == .pointer) return true;
+    // null literal → interface param (maybeCoerceArg keeps null_lit, ir.zig:7578)
+    if (from.kind == .optional and std.mem.eql(u8, from.name, "null") and to.kind == .iface_struct) return true;
     // interface / named struct
     if (from.kind == .struct_ty and to.kind == .iface_struct) return true;
     if (from.kind == .pointer and to.kind == .iface_struct) return true;
@@ -2244,4 +2483,314 @@ test "typeInfo and typeName builtins" {
     var cr = try check(std.testing.allocator, &file);
     defer cr.deinit();
     try std.testing.expect(cr.ok);
+}
+
+test "return type mismatch diagnosed (JOG-002.66)" {
+    const parse = @import("../parse/parse.zig");
+    const src =
+        \\fn f(): i64 { return "s" }
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
+    var found = false;
+    for (cr.diagnostics) |d| {
+        if (std.mem.indexOf(u8, d.message, "cannot return") != null) found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "go and lambda returns exempt from fn return gate (JOG-002.66)" {
+    const parse = @import("../parse/parse.zig");
+    const src =
+        \\fn main() {
+        \\    val t = go { return 42 }
+        \\    t.join()
+        \\    val inc = (x: i64): i64 -> x + 1
+        \\    val r = inc(1)
+        \\    if r == 2 {
+        \\        print("ok\n")
+        \\    }
+        \\}
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(cr.ok);
+}
+
+test "fn-value param call types its declared ret (JOG-002.66)" {
+    const parse = @import("../parse/parse.zig");
+    // A param declared `(i64) -> i64` carries the lambda's declared return, so
+    // `f(x)` in `apply` types i64, not void (resolveTypeExpr .iface_fn dropped
+    // the signature; the return gate then rejected `return f(x)` vs declared i64).
+    const src =
+        \\fn apply(x: i64, f: (i64) -> i64): i64 = f(x)
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(cr.ok);
+}
+
+test "user print fn shadows the print builtin (JOG-002.66)" {
+    const parse = @import("../parse/parse.zig");
+    // std/io declares `fn print(text: str): error?`; the check-time builtin
+    // print (typed void) must not shadow it, or `return print("\x6e")` in
+    // println would be rejected against error?.
+    const src =
+        \\fn print(text: str): error? {
+        \\    return null
+        \\}
+        \\fn f(): error? {
+        \\    return print("x")
+        \\}
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(cr.ok);
+}
+
+test "c-string arg satisfies a *byte extern param; str does not (JOG-002.67)" {
+    const parse = @import("../parse/parse.zig");
+    // C interop: `puts(c"hi")` where puts is `extern fn puts(s: *byte): i32`
+    // must check clean (flat_merge fixture uses the c-string form). A plain
+    // str arg must NOT satisfy *byte — lowering passes the {ptr,len} header
+    // as a bare data word, so the .67 arg gate keeps rejecting it.
+    const src =
+        \\@link("c")
+        \\extern {
+        \\    fn puts(s: *byte): i32
+        \\}
+        \\fn greet(): i32 {
+        \\    return puts(c"hi")
+        \\}
+        \\fn bad(): i32 {
+        \\    return puts("hi")
+        \\}
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
+    var matches: usize = 0;
+    for (cr.diagnostics) |d| {
+        if (std.mem.indexOf(u8, d.message, "does not match parameter type") != null) matches += 1;
+    }
+    // Exactly one: only the plain-str call is rejected — a regression that also
+    // rejects the valid c-string call would make this fail.
+    try std.testing.expect(matches == 1);
+}
+
+test "canAssign null to iface (JOG-002.67)" {
+    var from = TypeInfo{ .kind = .optional, .name = "null" };
+    var to = TypeInfo{ .kind = .iface_struct, .name = "Allocator" };
+    try std.testing.expect(canAssign(&from, &to));
+    var str_t = TypeInfo{ .kind = .string_ty, .name = "str" };
+    var i64_t = TypeInfo{ .kind = .i64_ty, .name = "i64", .bits = 64, .unsigned = false };
+    try std.testing.expect(!canAssign(&str_t, &i64_t));
+}
+
+test "arg coercion parity (JOG-002.67)" {
+    const parse = @import("../parse/parse.zig");
+    // Valid coercions must keep passing check: &x→iface, int literal→narrow
+    // int, null→iface. Mirrors context_iface.jog / addr_arg_iface_coerce forms.
+    const ok_src =
+        \\interface struct A {
+        \\    fn m(): i64
+        \\}
+        \\struct S {
+        \\    n: i64
+        \\}
+        \\fn *S.m(): i64 {
+        \\    return self.n
+        \\}
+        \\fn take(a: A): i64 {
+        \\    return a.m()
+        \\}
+        \\fn narrow(n: u8): u8 {
+        \\    return n
+        \\}
+        \\fn main() {
+        \\    var s = S(n: 1)
+        \\    val r1 = take(&s)
+        \\    val r2 = narrow(7)
+        \\    val r3 = take(null)
+        \\}
+        \\
+    ;
+    {
+        var file = try parse.Parser.parseFile(std.testing.allocator, ok_src);
+        defer file.deinit();
+        var cr = try check(std.testing.allocator, &file);
+        defer cr.deinit();
+        try std.testing.expect(cr.ok);
+    }
+    // Mismatches must be rejected with the existing diagnostic string.
+    const bad_src =
+        \\fn takesStr(s: str) { }
+        \\fn bad() {
+        \\    takesStr(42)
+        \\}
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, bad_src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
+    var found = false;
+    for (cr.diagnostics) |d| {
+        if (std.mem.indexOf(u8, d.message, "does not match parameter type") != null) found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "context providers satisfy calls (JOG-002.59)" {
+    const parse = @import("../parse/parse.zig");
+    const src =
+        \\interface struct A {
+        \\    fn m(): i64
+        \\}
+        \\struct S {
+        \\    n: i64
+        \\}
+        \\fn *S.m(): i64 {
+        \\    return self.n
+        \\}
+        \\fn needs() with (a: A) { }
+        \\fn okBlock() {
+        \\    with (S(n: 1)) { needs() }
+        \\}
+        \\fn okParam() with (a: A) {
+        \\    needs()
+        \\}
+        \\fn okCall() {
+        \\    needs() with (S(n: 1))
+        \\}
+        \\fn main() {
+        \\    with (S(n: 1)) { needs() }
+        \\}
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(cr.ok);
+}
+
+test "missing context diagnosed (JOG-002.59)" {
+    const parse = @import("../parse/parse.zig");
+    const src =
+        \\interface struct A {
+        \\    fn m(): i64
+        \\}
+        \\struct S {
+        \\    n: i64
+        \\}
+        \\fn *S.m(): i64 {
+        \\    return self.n
+        \\}
+        \\fn needs() with (a: A) { }
+        \\fn badCaller() {
+        \\    needs()
+        \\}
+        \\fn main() {
+        \\    needs()
+        \\}
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
+    var found = false;
+    for (cr.diagnostics) |d| {
+        if (std.mem.indexOf(u8, d.message, "missing context") != null) found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "generic method return substitutes concrete type args (JOG-002.72)" {
+    const parse = @import("../parse/parse.zig");
+    // Box<i64>().get(): []T must type as View_i64, not the module-global
+    // placeholder T (which the return gate would reject against []i64).
+    const ok_src =
+        \\struct Box<T> {
+        \\    v: T
+        \\}
+        \\fn Box<T>.get(): []T {
+        \\    var z: []T
+        \\    return z
+        \\}
+        \\fn f(): []i64 {
+        \\    val xs = Box<i64>()
+        \\    return xs.get()
+        \\}
+        \\fn g(): []i64 {
+        \\    val ys: Box<i64> = Box<i64>()
+        \\    return ys.get()
+        \\}
+        \\fn make<T>(): Box<T> {
+        \\    return Box<T>()
+        \\}
+        \\fn h(): []i64 {
+        \\    val zs = make<i64>()
+        \\    return zs.get()
+        \\}
+        \\fn main() { }
+        \\
+    ;
+    {
+        var file = try parse.Parser.parseFile(std.testing.allocator, ok_src);
+        defer file.deinit();
+        var cr = try check(std.testing.allocator, &file);
+        defer cr.deinit();
+        try std.testing.expect(cr.ok);
+    }
+    // Mismatched concrete arg must still be caught against the declared return.
+    const bad_src =
+        \\struct Box<T> {
+        \\    v: T
+        \\}
+        \\fn Box<T>.get(): []T {
+        \\    var z: []T
+        \\    return z
+        \\}
+        \\fn f(): []i64 {
+        \\    val xs = Box<u8>()
+        \\    return xs.get()
+        \\}
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, bad_src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
+    var found = false;
+    for (cr.diagnostics) |d| {
+        if (std.mem.indexOf(u8, d.message, "cannot return") != null) found = true;
+    }
+    try std.testing.expect(found);
 }

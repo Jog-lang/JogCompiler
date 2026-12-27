@@ -1,0 +1,4 @@
+// JOG-002.61: `_` arms parse but fail lowering (UnknownName when pattern _).
+enum E { A B }
+fn f(e: E): i64 { return when e { A -> 1 _ -> 0 } }
+fn main() { }

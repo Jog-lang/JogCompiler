@@ -1,0 +1,6 @@
+// JOG-002.66: return expressions must match the declared return type at
+// check, not fail or garbage at build. Expression bodies are returns too.
+fn badStr(): i64 { return "s" }
+fn badVoid() { return 5 }
+fn badExpr(): str = 42
+fn main() { }

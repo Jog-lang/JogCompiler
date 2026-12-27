@@ -1,0 +1,12 @@
+// JOG-002.67: arg/param type mismatches must be rejected at check, not
+// fail or garbage at build. int->str/bytes is already gated (JOG-002.64).
+fn takesStr(s: str) { }
+fn takesInt(n: i64) { }
+struct S { n: i64 }
+fn takesStruct(s: S) { }
+fn bad() {
+    takesStr(42)
+    takesInt("s")
+    takesStruct(7)
+}
+fn main() { }
