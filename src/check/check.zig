@@ -756,6 +756,8 @@ const Scope = struct {
     ret_ty: ?*TypeInfo = null,
     /// go/lambda boundary: returns inside belong to the child, not this fn
     ret_boundary: bool = false,
+    /// in-scope context providers (JOG-002.59): fn contexts + with values
+    providers: std.ArrayListUnmanaged(*TypeInfo) = .{},
 };
 
 const VarInfo = struct {
@@ -800,6 +802,8 @@ fn checkFunctionBody(
     }
     for (contexts) |ctx| {
         const ty = try resolveTypeExpr(a, types, ctx.ty, diags);
+        // JOG-002.59: fn contexts are providers for every call in the body.
+        try scope.providers.append(a, ty);
         if (ctx.name) |n| {
             try scope.vars.put(a, n, .{ .ty = ty, .mutable = false });
         }
@@ -970,8 +974,13 @@ fn checkStmt(
         },
         .break_stmt, .continue_stmt => {},
         .with_stmt => |ws| {
-            for (ws.values) |v| _ = try checkExpr(a, types, fns, structs, methods, scope, v, diags);
-            try checkBlock(a, types, fns, structs, methods, ws.body, diags, scope);
+            // JOG-002.59: with values are providers for the body (child scope).
+            var with_scope = Scope{ .parent = scope, .vars = .{}, .narrowed = .{} };
+            for (ws.values) |v| {
+                const vt = try checkExpr(a, types, fns, structs, methods, scope, v, diags);
+                try with_scope.providers.append(a, vt);
+            }
+            try checkBlock(a, types, fns, structs, methods, ws.body, diags, &with_scope);
         },
         .defer_stmt => |ds| {
             switch (ds) {
@@ -1404,6 +1413,8 @@ fn checkExpr(
                         for (c.args) |arg| _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
                     }
                     for (c.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
+                    // JOG-002.59: context-declaring fns need a provider in scope.
+                    try checkCalleeContexts(a, types, fns, structs, methods, scope, fd.contexts, c.with_args, fd.name, diags, e);
                     for (c.type_args) |ta| _ = try resolveTypeExpr(a, types, ta, diags);
                     if (fd.type_params.len > 0) {
                         // Explicit type args, or infer from first arg (int → i64).
@@ -1467,6 +1478,8 @@ fn checkExpr(
                                 for (c.args) |arg| _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
                             }
                             for (c.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
+                            // JOG-002.59: context-declaring fns need a provider in scope.
+                            try checkCalleeContexts(a, types, fns, structs, methods, scope, fd.contexts, c.with_args, fd.name, diags, e);
                             if (fd.ret) |r| return try resolveTypeExpr(a, types, r, diags);
                             return try voidType(a);
                         }
@@ -1508,6 +1521,8 @@ fn checkExpr(
                             }
                         }
                         try checkArgsAgainstParams(a, types, fns, structs, methods, scope, md.params, c.args, c.arg_names, diags, e);
+                        // JOG-002.59: context-declaring methods need a provider in scope.
+                        try checkCalleeContexts(a, types, fns, structs, methods, scope, md.contexts, c.with_args, c.callee.field.name, diags, e);
                         const result = if (md.ret) |r|
                             try resolveTypeExpr(a, types, r, diags)
                         else
@@ -1894,7 +1909,12 @@ fn checkExpr(
         },
         .go_block => |gb| {
             var go_scope = Scope{ .parent = scope, .vars = .{}, .narrowed = .{}, .ret_boundary = true };
-            for (gb.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
+            // JOG-002.59: go with_args are providers for the child body, checked
+            // in the PARENT scope (they are values from outside the go).
+            for (gb.with_args) |w| {
+                const wt = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
+                try go_scope.providers.append(a, wt);
+            }
             // Body sees parent locals (captures by address at lower time).
             try checkBlock(a, types, fns, structs, methods, gb.body, diags, &go_scope);
             // JOG-002.62: handle carries the child's result type (void = unit).
@@ -2128,6 +2148,60 @@ fn checkArgsAgainstParams(
             if (!canAssign(ti, param_ti)) {
                 try emitDiag(a, diags, arg, 1, 1, try std.fmt.allocPrint(a, "argument type '{s}' does not match parameter type '{s}'", .{ ti.name, param_ti.name }));
             }
+        }
+    }
+}
+
+/// JOG-002.59: every context-declaring callee must have a provider in scope
+/// (call-site with args first, then fn/with/go providers walking outward).
+/// Mirrors lowering's findAmbient/resolve-contexts: without a provider the
+/// build fails UnknownName — this moves that to check with a clear message.
+fn checkCalleeContexts(
+    a: std.mem.Allocator,
+    types: *std.StringHashMapUnmanaged(*TypeInfo),
+    fns: *std.StringHashMapUnmanaged(*ast.FnDecl),
+    structs: *std.StringHashMapUnmanaged(*ast.StructDecl),
+    methods: *std.StringHashMapUnmanaged(*ast.MethodDecl),
+    scope: *Scope,
+    callee_contexts: []ast.ContextParam,
+    with_args: []*ast.Expr,
+    fn_name: []const u8,
+    diags: *std.ArrayListUnmanaged(Diagnostic),
+    at: *ast.Expr,
+) CheckError!void {
+    if (callee_contexts.len == 0) return;
+    // Re-check the with args into a scratch list so duplicate diagnostics from
+    // the earlier pass don't double-print; we only need their TypeInfos.
+    var call_providers: std.ArrayListUnmanaged(*TypeInfo) = .{};
+    var scratch: std.ArrayListUnmanaged(Diagnostic) = .{};
+    for (with_args) |w| {
+        const wt = try checkExpr(a, types, fns, structs, methods, scope, w, &scratch);
+        try call_providers.append(a, wt);
+    }
+    for (callee_contexts) |cp| {
+        const want = try resolveTypeExpr(a, types, cp.ty, diags);
+        var found = false;
+        for (call_providers.items) |p| {
+            if (canAssign(p, want)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            var s: ?*Scope = scope;
+            while (s) |sc| {
+                for (sc.providers.items) |p| {
+                    if (canAssign(p, want)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) break;
+                s = sc.parent;
+            }
+        }
+        if (!found) {
+            try emitDiag(a, diags, at, 1, 1, try std.fmt.allocPrint(a, "missing context '{s}' for call to '{s}'; add a with (...) provider", .{ want.name, fn_name }));
         }
     }
 }
@@ -2404,6 +2478,73 @@ test "arg coercion parity (JOG-002.67)" {
     var found = false;
     for (cr.diagnostics) |d| {
         if (std.mem.indexOf(u8, d.message, "does not match parameter type") != null) found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "context providers satisfy calls (JOG-002.59)" {
+    const parse = @import("../parse/parse.zig");
+    const src =
+        \\interface struct A {
+        \\    fn m(): i64
+        \\}
+        \\struct S {
+        \\    n: i64
+        \\}
+        \\fn *S.m(): i64 {
+        \\    return self.n
+        \\}
+        \\fn needs() with (a: A) { }
+        \\fn okBlock() {
+        \\    with (S(n: 1)) { needs() }
+        \\}
+        \\fn okParam() with (a: A) {
+        \\    needs()
+        \\}
+        \\fn okCall() {
+        \\    needs() with (S(n: 1))
+        \\}
+        \\fn main() {
+        \\    with (S(n: 1)) { needs() }
+        \\}
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(cr.ok);
+}
+
+test "missing context diagnosed (JOG-002.59)" {
+    const parse = @import("../parse/parse.zig");
+    const src =
+        \\interface struct A {
+        \\    fn m(): i64
+        \\}
+        \\struct S {
+        \\    n: i64
+        \\}
+        \\fn *S.m(): i64 {
+        \\    return self.n
+        \\}
+        \\fn needs() with (a: A) { }
+        \\fn badCaller() {
+        \\    needs()
+        \\}
+        \\fn main() {
+        \\    needs()
+        \\}
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
+    var found = false;
+    for (cr.diagnostics) |d| {
+        if (std.mem.indexOf(u8, d.message, "missing context") != null) found = true;
     }
     try std.testing.expect(found);
 }

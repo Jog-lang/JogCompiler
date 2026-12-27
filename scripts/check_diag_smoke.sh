@@ -27,6 +27,7 @@ negatives=(
   "expecteq_int.jog|does not match parameter type"
   "return_mismatch.jog|cannot return"
   "arg_mismatch.jog|does not match parameter type"
+  "context_missing.jog|missing context"
 )
 
 for entry in "${negatives[@]}"; do
