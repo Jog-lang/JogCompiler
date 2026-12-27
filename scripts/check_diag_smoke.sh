@@ -28,6 +28,7 @@ negatives=(
   "return_mismatch.jog|cannot return"
   "arg_mismatch.jog|does not match parameter type"
   "context_missing.jog|missing context"
+  "context_binding.jog|context bindings are not supported yet"
 )
 
 for entry in "${negatives[@]}"; do

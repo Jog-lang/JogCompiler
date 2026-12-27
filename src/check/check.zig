@@ -1116,6 +1116,13 @@ fn checkExpr(
                 return ti;
             }
             if (types.get(name)) |t| return t;
+            if (std.mem.eql(u8, name, "context")) {
+                // `context name = value` is spec-reserved but not lowered yet.
+                // Dedicated diagnostic instead of "unknown name 'context'"
+                // (Friction 2026-12-21 / QuickRef: context keyword).
+                try emitDiag(a, diags, e, 1, 1, "context bindings are not supported yet (JOG-002.63); use with (value) { ... }");
+                return try voidType(a);
+            }
             try emitDiag(a, diags, e, 1, 1, try std.fmt.allocPrint(a, "unknown name '{s}'", .{name}));
             return try voidType(a);
         },
