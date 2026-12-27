@@ -1,0 +1,5 @@
+// JOG-002.61: a pattern that names no variant of the subject enum used to
+// pass check silently (no binding, body checked anyway).
+enum E { A }
+fn f(e: E): i64 { return when e { Nope -> 0 else -> 1 } }
+fn main() { }

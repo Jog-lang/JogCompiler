@@ -1629,8 +1629,27 @@ fn checkExpr(
         },
         .when_expr => |w| {
             const scrut_t = try checkExpr(a, types, fns, structs, methods, scope, w.scrutinee, diags);
+            // JOG-002.61: only enum subjects are lowered in this version.
+            if (scrut_t.kind != .enum_ty) {
+                try emitDiag(a, diags, e, 1, 1, "when requires an enum subject in this version (JOG-002.61)");
+            }
             var result: ?*TypeInfo = null;
             for (w.arms) |arm| {
+                // JOG-002.61: `_` arms parse but fail lowering (UnknownName);
+                // unknown variant patterns pass check but never bind/match.
+                if (std.mem.eql(u8, arm.pattern, "_")) {
+                    try emitDiag(a, diags, e, 1, 1, "wildcard _ arms are not supported yet (JOG-002.61); use else");
+                } else if (scrut_t.kind == .enum_ty) {
+                    var known = false;
+                    if (scrut_t.enum_decl) |ed| {
+                        for (ed.variants) |v| {
+                            if (std.mem.eql(u8, v.name, arm.pattern)) known = true;
+                        }
+                    } else known = true; // tag-only/unknown enum decl: stay lenient (mirrors enumIsComparable)
+                    if (!known) {
+                        try emitDiag(a, diags, e, 1, 1, try std.fmt.allocPrint(a, "unknown variant '{s}' for enum '{s}'", .{ arm.pattern, scrut_t.name }));
+                    }
+                }
                 // Bind payload locals for this arm (positional).
                 var arm_scope = Scope{
                     .parent = scope,

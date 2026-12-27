@@ -1,0 +1,4 @@
+// JOG-002.61: Some(n)/None arms on *T? are not supported; the payload
+// binding used to die as "unknown name 'n'".
+fn f(p: *i64?): i64 { return when p { Some(n) -> n None -> 0 } }
+fn main() { }
