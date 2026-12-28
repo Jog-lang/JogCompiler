@@ -1,0 +1,7 @@
+// JOG-002.74: the fn-name fallback must still diagnose real mismatches.
+fn twice(x: i64): i64 = x * 2
+fn bad(): str {
+    val f = twice
+    return f(5)
+}
+fn main() { }

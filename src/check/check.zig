@@ -1519,6 +1519,12 @@ fn checkExpr(
                         for (c.args) |arg| _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
                         for (c.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
                         if (v.ty.fn_ret) |r| return r;
+                        // JOG-002.74: a fn-value bound to a bare fn name is typed
+                        // name-only (.iface_fn sites at 1137/1654) with fn_ret=null;
+                        // recover the declared return type from the fn declaration.
+                        if (fns.get(v.ty.name)) |fd| {
+                            if (fd.ret) |r| return try resolveTypeExpr(a, types, r, diags);
+                        }
                         return try voidType(a);
                     }
                 }
@@ -2540,6 +2546,38 @@ test "fn-value param call types its declared ret (JOG-002.66)" {
     var cr = try check(std.testing.allocator, &file);
     defer cr.deinit();
     try std.testing.expect(cr.ok);
+}
+
+test "fn-value bound to fn name keeps return type (JOG-002.74)" {
+    const parse = @import("../parse/parse.zig");
+    // A fn-value bound to a bare fn name is typed name-only (no fn_ret), so
+    // `f(5)` was typed void and the return gate rejected it against i64.
+    const src =
+        \\fn twice(x: i64): i64 = x * 2
+        \\fn g(): i64 { val f = twice; return f(5) }
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(cr.ok);
+}
+
+test "fn-name fallback still diagnoses return mismatch (JOG-002.74)" {
+    const parse = @import("../parse/parse.zig");
+    const src =
+        \\fn twice(x: i64): i64 = x * 2
+        \\fn bad(): str { val f = twice; return f(5) }
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
 }
 
 test "user print fn shadows the print builtin (JOG-002.66)" {

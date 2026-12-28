@@ -1,0 +1,17 @@
+// JOG-002.74: a fn-value bound to a bare fn name keeps its return type
+// under the JOG-002.66 return gate (was typed void -> false positive).
+import std.testing
+
+fn twice(x: i64): i64 = x * 2
+
+fn viaFnValue(): i64 {
+    val f = twice
+    return f(5)
+}
+
+@test
+fn fnValueReturn() with (t: testing.Testing) {
+    t.expect(viaFnValue() == 10)
+    val f = twice
+    t.expect(f(3) == 6)
+}
