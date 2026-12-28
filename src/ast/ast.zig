@@ -421,6 +421,9 @@ pub const WhenExpr = struct {
     scrutinee: *Expr,
     arms: []WhenArm,
     else_body: ?*Expr,
+    /// JOG-002.73: true when parsed as a bare expression statement (value
+    /// discarded). checkBlockValue clears it when the block's value is used.
+    stmt_pos: bool = false,
 };
 
 pub const WhenArm = struct {

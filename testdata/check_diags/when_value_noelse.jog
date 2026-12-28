@@ -1,0 +1,12 @@
+// JOG-002.73: a value-when without else silently returned 0 on an uncovered
+// variant. Both a direct return and a block-value (if-branch) when must fail
+// at check now.
+enum E { A B }
+fn f(): i64 {
+    val e = E.B
+    return when e { A -> 1 }
+}
+fn g(e: E): i64 {
+    return if true { when e { A -> 1 } } else { 0 }
+}
+fn main() { }

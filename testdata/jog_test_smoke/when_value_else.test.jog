@@ -1,0 +1,22 @@
+// JOG-002.73: value-when WITH else, statement-when WITHOUT else, and
+// block-value when all stay legal under the gate.
+import std.testing
+
+enum E { A B }
+
+fn cover(e: E): i64 {
+    return when e { A -> 1 else -> 2 }
+}
+
+fn viaIf(e: E, c: bool): i64 {
+    return if c { when e { A -> 1 else -> 2 } } else { 0 }
+}
+
+@test
+fn whenElseGate() with (t: testing.Testing) {
+    t.expect(cover(E.A) == 1)
+    t.expect(cover(E.B) == 2)
+    t.expect(viaIf(E.B, true) == 2)
+    val e = E.B
+    when e { B -> t.expect(true) }
+}

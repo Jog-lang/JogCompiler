@@ -33,6 +33,7 @@ negatives=(
   "when_wildcard.jog|wildcard _ arms"
   "when_nonenum.jog|when requires an enum subject"
   "when_unknown_variant.jog|unknown variant"
+  "when_value_noelse.jog|requires an else arm"
 )
 
 for entry in "${negatives[@]}"; do

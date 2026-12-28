@@ -843,10 +843,13 @@ fn checkBlock(
     diags: *std.ArrayListUnmanaged(Diagnostic),
     parent_scope: ?*Scope,
 ) CheckError!void {
-    _ = try checkBlockValue(a, types, fns, structs, methods, block, diags, parent_scope);
+    _ = try checkBlockValue(a, types, fns, structs, methods, block, diags, parent_scope, false);
 }
 
 /// Typecheck a block; return the type of its last expression statement (block value), or void.
+/// consume_value: true when the last expression's value is USED (if-expr branch, lambda body) —
+/// a value-when there needs else. false (checkBlock, deferred wrap, etc.) means the last
+/// expression is still a discarded statement, so statement-when stays legal.
 fn checkBlockValue(
     a: std.mem.Allocator,
     types: *std.StringHashMapUnmanaged(*TypeInfo),
@@ -856,6 +859,7 @@ fn checkBlockValue(
     block: *ast.Block,
     diags: *std.ArrayListUnmanaged(Diagnostic),
     parent_scope: ?*Scope,
+    consume_value: bool,
 ) CheckError!*TypeInfo {
     var scope = Scope{
         .parent = parent_scope,
@@ -869,6 +873,11 @@ fn checkBlockValue(
     }
     const last = block.stmts[last_i];
     if (last == .expr) {
+        // JOG-002.73: when the block's last expression is consumed as a VALUE (even
+        // though the parser saw statement position), a when here needs else.
+        if (consume_value) {
+            if (last.expr.* == .when_expr) last.expr.when_expr.stmt_pos = false;
+        }
         return try checkExpr(a, types, fns, structs, methods, &scope, last.expr, diags);
     }
     try checkStmt(a, types, fns, structs, methods, &scope, last, diags);
@@ -1767,6 +1776,12 @@ fn checkExpr(
                 const bt = try checkExpr(a, types, fns, structs, methods, scope, eb, diags);
                 if (result == null) result = bt;
             }
+            // JOG-002.73: a value-when without else silently returned 0 on an
+            // uncovered variant; reject instead. Statement-when is exempt
+            // (stmt_pos set by the parser; block-value clears it).
+            if (w.else_body == null and !w.stmt_pos) {
+                try emitDiag(a, diags, e, 1, 1, "when used as a value requires an else arm (JOG-002.73)");
+            }
             return result orelse try voidType(a);
         },
         .if_expr => |ifs| {
@@ -1776,9 +1791,9 @@ fn checkExpr(
             if (nullCheckIdent(ifs.cond)) |name| {
                 try then_scope.narrowed.put(a, name, {});
             }
-            const then_t = try checkBlockValue(a, types, fns, structs, methods, ifs.then_block, diags, &then_scope);
+            const then_t = try checkBlockValue(a, types, fns, structs, methods, ifs.then_block, diags, &then_scope, true);
             if (ifs.else_block) |eb| {
-                const else_t = try checkBlockValue(a, types, fns, structs, methods, eb, diags, scope);
+                const else_t = try checkBlockValue(a, types, fns, structs, methods, eb, diags, scope, true);
                 if (!canAssign(then_t, else_t) and !canAssign(else_t, then_t)) {
                     try emitDiag(a, diags, e, 1, 1, "if expression branches have different types");
                 }
@@ -2213,7 +2228,7 @@ fn checkLambda(
     if (lam.expr_body) |eb| {
         body_ty = try checkExpr(a, types, fns, structs, methods, &child, eb, diags);
     } else if (lam.block) |b| {
-        body_ty = try checkBlockValue(a, types, fns, structs, methods, b, diags, &child);
+        body_ty = try checkBlockValue(a, types, fns, structs, methods, b, diags, &child, true);
     }
 
     const ti = try a.create(TypeInfo);
@@ -2578,6 +2593,37 @@ test "fn-name fallback still diagnoses return mismatch (JOG-002.74)" {
     var cr = try check(std.testing.allocator, &file);
     defer cr.deinit();
     try std.testing.expect(!cr.ok);
+}
+
+test "value-when requires else (JOG-002.73)" {
+    const parse = @import("../parse/parse.zig");
+    // Value position: return-when without else must be diagnosed.
+    const bad =
+        \\enum E { A B }
+        \\fn f(): i64 { val e = E.B; return when e { A -> 1 } }
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, bad);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
+    if (cr.diagnostics.len == 0) return error.NoDiag;
+    try std.testing.expect(std.mem.indexOf(u8, cr.diagnostics[0].message, "requires an else arm") != null);
+
+    // Statement position: no else stays legal.
+    const ok =
+        \\enum E { A B }
+        \\fn f(e: E) { when e { A -> 0 } }
+        \\fn main() { }
+        \\
+    ;
+    var file2 = try parse.Parser.parseFile(std.testing.allocator, ok);
+    defer file2.deinit();
+    var cr2 = try check(std.testing.allocator, &file2);
+    defer cr2.deinit();
+    try std.testing.expect(cr2.ok);
 }
 
 test "user print fn shadows the print builtin (JOG-002.66)" {
