@@ -1776,11 +1776,34 @@ fn checkExpr(
                 const bt = try checkExpr(a, types, fns, structs, methods, scope, eb, diags);
                 if (result == null) result = bt;
             }
-            // JOG-002.73: a value-when without else silently returned 0 on an
-            // uncovered variant; reject instead. Statement-when is exempt
-            // (stmt_pos set by the parser; block-value clears it).
+            // JOG-002.73 (Ivan 2026-12-31): a value-when without else used to
+            // silently return 0 on an uncovered variant; now it needs else
+            // UNLESS every enum variant is covered (exhaustive matches are
+            // legal without else). Statement-when is exempt (stmt_pos set by
+            // the parser; block-value clears it).
             if (w.else_body == null and !w.stmt_pos) {
-                try emitDiag(a, diags, e, 1, 1, "when used as a value requires an else arm (JOG-002.73)");
+                var exhaustive = false;
+                if (scrut_t.kind == .enum_ty) {
+                    if (scrut_t.enum_decl) |ed| {
+                        exhaustive = true;
+                        for (ed.variants) |v| {
+                            var covered = false;
+                            for (w.arms) |arm| {
+                                if (std.mem.eql(u8, arm.pattern, v.name)) {
+                                    covered = true;
+                                    break;
+                                }
+                            }
+                            if (!covered) {
+                                exhaustive = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!exhaustive) {
+                    try emitDiag(a, diags, e, 1, 1, "when used as a value requires an else arm (JOG-002.73) unless every variant is covered");
+                }
             }
             return result orelse try voidType(a);
         },
@@ -2624,6 +2647,35 @@ test "value-when requires else (JOG-002.73)" {
     var cr2 = try check(std.testing.allocator, &file2);
     defer cr2.deinit();
     try std.testing.expect(cr2.ok);
+}
+
+test "exhaustive value-when omits else (Ivan 2026-12-31)" {
+    const parse = @import("../parse/parse.zig");
+    // Value position, every variant covered: no else needed.
+    const ok =
+        \\enum E { A B C }
+        \\fn f(): i64 { val e = E.B; return when e { A -> 1 B -> 2 C -> 3 } }
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, ok);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(cr.ok);
+
+    // Value position, a gap: no else is still an error (JOG-002.73).
+    const gap =
+        \\enum E { A B C }
+        \\fn f(): i64 { val e = E.B; return when e { A -> 1 B -> 2 } }
+        \\fn main() { }
+        \\
+    ;
+    var file2 = try parse.Parser.parseFile(std.testing.allocator, gap);
+    defer file2.deinit();
+    var cr2 = try check(std.testing.allocator, &file2);
+    defer cr2.deinit();
+    try std.testing.expect(!cr2.ok);
 }
 
 test "user print fn shadows the print builtin (JOG-002.66)" {
