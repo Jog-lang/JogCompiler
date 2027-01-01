@@ -450,6 +450,17 @@ jogrt_current_disp:
 .globl jogrt_dispatcher_single
 .type jogrt_dispatcher_single, @function
 jogrt_dispatcher_single:
+  # JOG-002.68: already single -> idempotent no-op. MUST precede the late
+  # checks: the first install's coro_init -> pool_register sets npools=1,
+  # so a reinstall would otherwise take the late path (wave-12's guard sat
+  # after the late checks and was unreachable). mode 1 is only ever set here.
+  cmp qword ptr [rip + jogrt_disp_mode], 1
+  jne .Ldisp_single_checks
+  cmp qword ptr [rip + jogrt_nworkers], 1
+  jne .Ldisp_single_checks
+  xor eax, eax
+  ret
+.Ldisp_single_checks:
   cmp qword ptr [rip + jogrt_pool_started], 0
   jne .Ldisp_single_late
   cmp qword ptr [rip + jogrt_npools], 0

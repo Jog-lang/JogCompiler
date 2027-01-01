@@ -1,0 +1,25 @@
+// JOG-002.68: two @test fns each installing dispatcher_single() in one
+// test process. The second install used to take the late path and segfault.
+import std.testing
+
+@test
+fn first() with (t: testing.Testing) {
+    dispatcher_single()
+    var n: i64 = 0
+    scope {
+        val task = go { n = 1 }
+        task.join()
+    }
+    t.expect(n == 1)
+}
+
+@test
+fn second() with (t: testing.Testing) {
+    dispatcher_single()
+    var n: i64 = 0
+    scope {
+        val task = go { n = 2 }
+        task.join()
+    }
+    t.expect(n == 2)
+}
