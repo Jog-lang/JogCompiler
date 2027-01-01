@@ -428,7 +428,7 @@ jogrt_pool_enqueue:
   ret
 .Lpenq_bad:
   lea rdi, [rip + jogrt_disp_bad_msg]
-  mov esi, jogrt_disp_bad_msg_len
+  mov esi, OFFSET jogrt_disp_bad_msg_len
   call jogrt_panic
 
 # → rax = current Dispatcher id (ambient if home/main)
@@ -450,6 +450,17 @@ jogrt_current_disp:
 .globl jogrt_dispatcher_single
 .type jogrt_dispatcher_single, @function
 jogrt_dispatcher_single:
+  # JOG-002.68: already single -> idempotent no-op. MUST precede the late
+  # checks: the first install's coro_init -> pool_register sets npools=1,
+  # so a reinstall would otherwise take the late path (wave-12's guard sat
+  # after the late checks and was unreachable). mode 1 is only ever set here.
+  cmp qword ptr [rip + jogrt_disp_mode], 1
+  jne .Ldisp_single_checks
+  cmp qword ptr [rip + jogrt_nworkers], 1
+  jne .Ldisp_single_checks
+  xor eax, eax
+  ret
+.Ldisp_single_checks:
   cmp qword ptr [rip + jogrt_pool_started], 0
   jne .Ldisp_single_late
   cmp qword ptr [rip + jogrt_npools], 0
@@ -462,7 +473,7 @@ jogrt_dispatcher_single:
   ret
 .Ldisp_single_late:
   lea rdi, [rip + jogrt_disp_late_msg]
-  mov esi, jogrt_disp_late_msg_len
+  mov esi, OFFSET jogrt_disp_late_msg_len
   call jogrt_panic
 
 # dispatcher_pool(n): n==0 → default; ambient multi-worker primary pool.
@@ -497,7 +508,7 @@ jogrt_dispatcher_pool:
   ret
 .Ldisp_pool_late:
   lea rdi, [rip + jogrt_disp_late_msg]
-  mov esi, jogrt_disp_late_msg_len
+  mov esi, OFFSET jogrt_disp_late_msg_len
   call jogrt_panic
 
 # dispatcher_new(n): create another Dispatcher pool (cross-pool with hops).
@@ -551,7 +562,7 @@ jogrt_dispatcher_new:
   ret
 .Ldisp_new_fail:
   lea rdi, [rip + jogrt_disp_new_fail_msg]
-  mov esi, jogrt_disp_new_fail_msg_len
+  mov esi, OFFSET jogrt_disp_new_fail_msg_len
   call jogrt_panic
 
 # dispatcher_get(id): validate and return Dispatcher handle
@@ -571,7 +582,7 @@ jogrt_dispatcher_get:
   ret
 .Ldisp_get_bad:
   lea rdi, [rip + jogrt_disp_bad_msg]
-  mov esi, jogrt_disp_bad_msg_len
+  mov esi, OFFSET jogrt_disp_bad_msg_len
   call jogrt_panic
 
 # dispatcher_io(): singleton elastic blocking/IO Dispatcher (Kotlin IO analogue).
@@ -661,7 +672,7 @@ jogrt_dispatcher_io:
   ret
 .Lio_fail:
   lea rdi, [rip + jogrt_disp_io_fail_msg]
-  mov esi, jogrt_disp_io_fail_msg_len
+  mov esi, OFFSET jogrt_disp_io_fail_msg_len
   call jogrt_panic
 
 # rdi = pool id — grow one worker if elastic backlog warrants it.
@@ -862,11 +873,11 @@ jogrt_dispatcher_enter:
   ret
 .Ldisp_enter_bad:
   lea rdi, [rip + jogrt_disp_bad_msg]
-  mov esi, jogrt_disp_bad_msg_len
+  mov esi, OFFSET jogrt_disp_bad_msg_len
   call jogrt_panic
 .Ldisp_enter_nest:
   lea rdi, [rip + jogrt_disp_nest_msg]
-  mov esi, jogrt_disp_nest_msg_len
+  mov esi, OFFSET jogrt_disp_nest_msg_len
   call jogrt_panic
 
 # Leave innermost Dispatcher with-block.
@@ -927,7 +938,7 @@ jogrt_dispatcher_leave:
   ret
 .Ldisp_leave_under:
   lea rdi, [rip + jogrt_disp_under_msg]
-  mov esi, jogrt_disp_under_msg_len
+  mov esi, OFFSET jogrt_disp_under_msg_len
   call jogrt_panic
 
 # ---------------------------------------------------------------------------
@@ -959,7 +970,7 @@ jogrt_coro_stack_alloc:
   ret
 .Lcoro_stack_fail:
   lea rdi, [rip + jogrt_coro_oom_msg]
-  mov esi, jogrt_coro_oom_msg_len
+  mov esi, OFFSET jogrt_coro_oom_msg_len
   call jogrt_panic
 
 # rdi = slot, rsi = fn, rdx = arg
@@ -1048,7 +1059,7 @@ jogrt_inbox_push:
   lea rdi, [rdi + rbx * 8]
   call jogrt_unlock
   lea rdi, [rip + jogrt_wq_full_msg]
-  mov esi, jogrt_wq_full_msg_len
+  mov esi, OFFSET jogrt_wq_full_msg_len
   call jogrt_panic
 
 .type jogrt_inbox_pop, @function
@@ -1141,7 +1152,7 @@ jogrt_wq_push:
   ret
 .Lwq_push_full:
   lea rdi, [rip + jogrt_wq_full_msg]
-  mov esi, jogrt_wq_full_msg_len
+  mov esi, OFFSET jogrt_wq_full_msg_len
   call jogrt_panic
 
 .type jogrt_wq_pop, @function
@@ -1558,7 +1569,7 @@ jogrt_spawn_workers:
   ret
 .Lspawn_fail:
   lea rdi, [rip + jogrt_pool_fail_msg]
-  mov esi, jogrt_pool_fail_msg_len
+  mov esi, OFFSET jogrt_pool_fail_msg_len
   call jogrt_panic
 
 .type jogrt_pool_ensure, @function
@@ -1655,7 +1666,7 @@ jogrt_go:
   call jogrt_unlock
 .Lcoro_go_fail:
   lea rdi, [rip + jogrt_coro_go_fail_msg]
-  mov esi, jogrt_coro_go_fail_msg_len
+  mov esi, OFFSET jogrt_coro_go_fail_msg_len
   call jogrt_panic
 
 .globl jogrt_yield

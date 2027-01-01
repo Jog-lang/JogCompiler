@@ -1,0 +1,24 @@
+// JOG-002.70: join breaks on scope cancel instead of waiting for the child.
+// Single dispatcher: cancel() runs before the child is scheduled, so join
+// sees the cancelled scope first. Pre-fix, join waits for the child's 42;
+// post-fix, the cancelled join of an unfinished task yields a zeroed result.
+import std.testing
+
+@test
+fn joinCancelBreak() with (t: testing.Testing) {
+    dispatcher_single()
+    var got: i64 = -1
+    scope {
+        val ch = Chan<i64>.init(0)
+        val task = go {
+            val (v, e) = ch.recv()
+            if e == ErrCancelled {
+                return 42
+            }
+            return v
+        }
+        cancel()
+        got = task.join()
+    }
+    t.expect(got == 0)
+}

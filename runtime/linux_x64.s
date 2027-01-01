@@ -267,7 +267,7 @@ jogrt_alloc:
   ret
 2:
   lea rdi, [rip + jogrt_oom_msg]
-  mov esi, jogrt_oom_msg_len
+  mov esi, OFFSET jogrt_oom_msg_len
   call jogrt_panic
 
 # Freeable bump: return current watermark (pass to jogrt_alloc_reset).

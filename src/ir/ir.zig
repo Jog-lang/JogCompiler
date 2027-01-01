@@ -957,6 +957,7 @@ fn resolveRetName(a: std.mem.Allocator, structs: *std.StringHashMapUnmanaged(Str
         .optional => |inner| try resolveRetName(a, structs, inner),
         .pointer, .pointer_const => |inner| try resolveRetName(a, structs, inner),
         .array => |arr| try resolveRetName(a, structs, arr.elem),
+        .slice_view => |sv| try ensureSliceStruct(a, structs, sv.elem),
         else => "",
     };
 }
@@ -4141,6 +4142,63 @@ fn lowerForIn(ctx: *Ctx, fs: ast.ForInStmt) LowerError!void {
         }
         return;
     }
+    // Open slice / slice-valued call or var: the iter is a `{ptr,len}` header.
+    const iter_meta = inferMetaFromExpr(ctx, fs.iter);
+    if (iter_meta) |im| {
+        if (isSliceHeaderMeta(im)) {
+            const hdr = try lowerExpr(ctx, fs.iter);
+            const data_base = try ctx.fresh();
+            try ctx.emit(.{ .op = .load, .dst = data_base, .src0 = hdr });
+            const len_addr = try ctx.fresh();
+            const eight = try ctx.fresh();
+            try ctx.emit(.{ .op = .iconst, .dst = eight, .aux = 8 });
+            try ctx.emit(.{ .op = .add, .dst = len_addr, .src0 = hdr, .src1 = eight });
+            const full_len = try ctx.fresh();
+            try ctx.emit(.{ .op = .load, .dst = full_len, .src0 = len_addr });
+            const iv = try ctx.fresh();
+            try ctx.emit(.{ .op = .iconst, .dst = iv, .aux = 0 });
+            const head: i64 = @intCast(ctx.insts.items.len);
+            const cmp = try ctx.fresh();
+            try ctx.emit(.{ .op = .lt, .dst = cmp, .src0 = iv, .src1 = full_len });
+            const jz_i = ctx.insts.items.len;
+            try ctx.emit(.{ .op = .jz, .src0 = cmp, .aux = 0 });
+            const stride = sliceHeaderElemStride(ctx, im);
+            const byte_elem = stride == 1;
+            const scale = try ctx.fresh();
+            try ctx.emit(.{ .op = .iconst, .dst = scale, .aux = stride });
+            const off = try ctx.fresh();
+            try ctx.emit(.{ .op = .mul, .dst = off, .src0 = iv, .src1 = scale });
+            const addr = try ctx.fresh();
+            try ctx.emit(.{ .op = .add, .dst = addr, .src0 = data_base, .src1 = off });
+            const elem = try ctx.fresh();
+            if (byte_elem) {
+                try ctx.emit(.{ .op = .load8, .dst = elem, .src0 = addr });
+            } else {
+                try ctx.emit(.{ .op = .load, .dst = elem, .src0 = addr });
+            }
+            try ctx.slots.put(ctx.a, fs.name, elem);
+            try ctx.meta.put(ctx.a, fs.name, .{ .kind = .scalar, .type_name = if (sliceElemTypeName(ctx, fs.iter)) |en| en else "i64" });
+            try ctx.loop_defer_depths.append(ctx.a, ctx.defer_stack.items.len);
+            try lowerBlock(ctx, fs.body);
+            _ = ctx.loop_defer_depths.pop();
+            const cont_pos: i64 = @intCast(ctx.insts.items.len);
+            const one = try ctx.fresh();
+            try ctx.emit(.{ .op = .iconst, .dst = one, .aux = 1 });
+            try ctx.emit(.{ .op = .add, .dst = iv, .src0 = iv, .src1 = one });
+            try ctx.emit(.{ .op = .jmp, .aux = head });
+            const end_pos: i64 = @intCast(ctx.insts.items.len);
+            ctx.insts.items[jz_i].aux = end_pos;
+            while (ctx.break_jmps.items.len > break_mark) {
+                const ji = ctx.break_jmps.pop().?;
+                ctx.insts.items[ji].aux = end_pos;
+            }
+            while (ctx.continue_jmps.items.len > cont_mark) {
+                const ji = ctx.continue_jmps.pop().?;
+                ctx.insts.items[ji].aux = cont_pos;
+            }
+            return;
+        }
+    }
     // Array / pack for-in: for x in xs
     const base = try lowerExpr(ctx, fs.iter);
     var alen: u64 = 0;
@@ -7177,12 +7235,22 @@ fn lowerLambda(ctx: *Ctx, lam: ast.Lambda) LowerError!u32 {
     if (lam.expr_body) |eb| collectCaptures(ctx, eb, param_names.items, &captures);
     if (lam.block) |b| collectCapturesBlock(ctx, b, param_names.items, &captures);
 
+    // JOG-002.72 (unmasked by std/list): inherit the ambient context providers
+    // visible at the lambda's creation site. The checker resolves context calls
+    // in the body outward through lambda scopes, so the lowerer must deliver the
+    // same providers into the child frame — capture each provider VALUE (one
+    // word: allocator/dispatcher handle) into the env like any other capture.
+    // Without this, a lambda body calling a `with (a: Allocator)` method under
+    // an enclosing `with (mem.heap())` fails findAmbient with UnknownName.
+    var prov_captures: std.ArrayListUnmanaged(Ambient) = .{};
+    for (ctx.ambient.items) |prov| try prov_captures.append(ctx.a, prov);
+
     const seq = ctx.lambda_seq.*;
     ctx.lambda_seq.* += 1;
     const name = try std.fmt.allocPrint(ctx.a, "jog_lambda_{d}", .{seq});
 
     const body = try lambdaBodyBlock(ctx.a, lam);
-    const has_captures = captures.items.len > 0;
+    const has_captures = captures.items.len > 0 or prov_captures.items.len > 0;
 
     // Synthetic params: optional env (*byte), then lambda params.
     var synth_params: std.ArrayListUnmanaged(ast.Param) = .{};
@@ -7205,7 +7273,7 @@ fn lowerLambda(ctx: *Ctx, lam: ast.Lambda) LowerError!u32 {
         .params = owned_params,
     });
 
-    const f = try lowerLambdaFn(ctx, name, if (has_captures) captures.items else &.{}, lam.params, body);
+    const f = try lowerLambdaFn(ctx, name, if (has_captures) captures.items else &.{}, prov_captures.items, lam.params, body);
     try ctx.pending_funcs.append(ctx.a, f);
 
     if (!has_captures) {
@@ -7213,7 +7281,7 @@ fn lowerLambda(ctx: *Ctx, lam: ast.Lambda) LowerError!u32 {
     }
 
     // Build env array of pointers to captured locals on the parent stack.
-    const ncap = captures.items.len;
+    const ncap = captures.items.len + prov_captures.items.len;
     const first = try ctx.fresh();
     try ctx.emit(.{ .op = .iconst, .dst = first, .aux = 0 });
     var ci: usize = 1;
@@ -7244,6 +7312,15 @@ fn lowerLambda(ctx: *Ctx, lam: ast.Lambda) LowerError!u32 {
         try ctx.emit(.{ .op = .sub, .dst = slot_addr, .src0 = env_ptr, .src1 = off });
         try ctx.emit(.{ .op = .store, .src0 = slot_addr, .src1 = addr });
     }
+    // Provider values ride the same env buffer after the named captures.
+    for (prov_captures.items, 0..) |prov, j| {
+        const i = captures.items.len + j;
+        const slot_addr = try ctx.fresh();
+        const off = try ctx.fresh();
+        try ctx.emit(.{ .op = .iconst, .dst = off, .aux = @intCast(i * 8) });
+        try ctx.emit(.{ .op = .sub, .dst = slot_addr, .src0 = env_ptr, .src1 = off });
+        try ctx.emit(.{ .op = .store, .src0 = slot_addr, .src1 = prov.slot });
+    }
     return try lowerFnValuePair(ctx, name, env_ptr);
 }
 
@@ -7251,6 +7328,7 @@ fn lowerLambdaFn(
     parent_ctx: *Ctx,
     name: []const u8,
     captures: []const []const u8,
+    prov_captures: []const Ambient,
     lam_params: []ast.Param,
     body: *ast.Block,
 ) LowerError!Func {
@@ -7265,7 +7343,7 @@ fn lowerLambdaFn(
     var empty_subst: std.StringHashMapUnmanaged([]const u8) = .{};
 
     // Bind params (env first if present).
-    if (captures.len > 0) {
+    if (captures.len > 0 or prov_captures.len > 0) {
         const env_slot = next_slot;
         next_slot += 1;
         try slots.put(parent_ctx.a, "__env", env_slot);
@@ -7319,7 +7397,7 @@ fn lowerLambdaFn(
     };
 
     // Prologue: bind each capture as capture_ptr loaded from env[i].
-    if (captures.len > 0) {
+    if (captures.len > 0 or prov_captures.len > 0) {
         const env_slot = slots.get("__env").?;
         for (captures, 0..) |cname, i| {
             const off = try ctx.fresh();
@@ -7330,7 +7408,37 @@ fn lowerLambdaFn(
             const ptr = try ctx.fresh();
             try ctx.emit(.{ .op = .load, .dst = ptr, .src0 = addr });
             try slots.put(parent_ctx.a, cname, ptr);
-            try meta.put(parent_ctx.a, cname, .{ .kind = .capture_ptr, .type_name = "i64" });
+            // JOG-002.72 (unmasked by std/list): pointer-ish locals (struct/array/
+            // iface) are captured by VALUE (env holds the pointer — see the copy at
+            // the capture site), so the child keeps the parent's kind+type or method
+            // dispatch sees `i64` and dies UnknownName. Scalars are captured as an
+            // address; capture_ptr keeps `lowerExpr`'s deref load.
+            const pm = parent_ctx.meta.get(cname);
+            if (pm != null and
+                (pm.?.kind == .struct_ptr or pm.?.kind == .array_ptr or pm.?.kind == .iface_ptr))
+            {
+                try meta.put(parent_ctx.a, cname, pm.?);
+            } else {
+                try meta.put(parent_ctx.a, cname, .{
+                    .kind = .capture_ptr,
+                    .type_name = if (pm) |m| m.type_name else "i64",
+                });
+            }
+        }
+        // JOG-002.72: context providers inherited from the creation site ride the
+        // env buffer after the named captures. Load each provider VALUE into a
+        // child slot and register it in the child's ambient so context-taking
+        // calls in the body (findAmbient) resolve like they would at the creation
+        // site. See the matching env-write in lowerLambda.
+        for (prov_captures, 0..) |prov, j| {
+            const i = captures.len + j;
+            const off = try ctx.fresh();
+            try ctx.emit(.{ .op = .iconst, .dst = off, .aux = @intCast(i * 8) });
+            const addr = try ctx.fresh();
+            try ctx.emit(.{ .op = .sub, .dst = addr, .src0 = env_slot, .src1 = off });
+            const val = try ctx.fresh();
+            try ctx.emit(.{ .op = .load, .dst = val, .src0 = addr });
+            try ambient.append(parent_ctx.a, .{ .slot = val, .type_name = prov.type_name });
         }
     }
 

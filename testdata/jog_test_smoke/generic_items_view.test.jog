@@ -1,0 +1,25 @@
+// JOG-002.72: generic method slice returns lower with substituted element
+// types — for-in, view.len, and repeated items() calls on List<i64>.
+import std.testing
+import std.list
+import std.mem
+
+@test
+fn itemsViewLowers() with (t: testing.Testing) {
+    with (mem.heap()) {
+        var xs: list.List<i64>
+        xs.push(7)
+        xs.push(9)
+        var n: i64 = 0
+        var sum: i64 = 0
+        for x in xs.items() {
+            n = n + 1
+            sum = sum + x
+        }
+        t.expect(n == 2)
+        t.expect(sum == 16)
+        val v = xs.items()
+        t.expect(v.len == 2)
+        xs.free()
+    }
+}

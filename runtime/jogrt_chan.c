@@ -224,6 +224,7 @@ static int take_sender(Chan *chan, void *dest) {
         CoroSide *side;
         if (!waiter->live) {
             chan->send_q = waiter->next;
+            if (waiter->next) waiter->next->prev = waiter->prev;
             continue;
         }
         side = side_of(waiter->coro);
@@ -249,6 +250,7 @@ static int give_receiver(Chan *chan, const void *src) {
         CoroSide *side;
         if (!waiter->live) {
             chan->recv_q = waiter->next;
+            if (waiter->next) waiter->next->prev = waiter->prev;
             continue;
         }
         side = side_of(waiter->coro);
@@ -370,6 +372,7 @@ void jogrt_chan_close(void *chan) {
         CoroSide *side;
         if (!waiter->live) {
             target->recv_q = waiter->next;
+            if (waiter->next) waiter->next->prev = waiter->prev;
             continue;
         }
         side = side_of(waiter->coro);
@@ -392,6 +395,7 @@ void jogrt_chan_close(void *chan) {
         CoroSide *side;
         if (!waiter->live) {
             target->send_q = waiter->next;
+            if (waiter->next) waiter->next->prev = waiter->prev;
             continue;
         }
         side = side_of(waiter->coro);
@@ -780,12 +784,15 @@ int64_t jogrt_task_begin(int64_t cid, uint64_t token) {
     if (cid <= 0 || cid >= JOGRT_CORO_MAX) panic_msg("bad task id\n");
     side = side_of(cid);
     side->task_live = 1;
+    chans_lock();
     __atomic_store_n(&side->task_done, 0, __ATOMIC_RELAXED);
     side->result = 0;
     side->result_size = 0;
     /* Token lands last (release): a join seeing the new token also sees the
-       cleared done/result above. */
+       cleared done/result above. Locked so join's check+copy is atomic
+       against recycle (JOG-002.70). */
     __atomic_store_n(&side->task_token, token, __ATOMIC_RELEASE);
+    chans_unlock();
     return cid;
 }
 
@@ -826,12 +833,21 @@ void jogrt_task_join(int64_t task, void *out, uint64_t size) {
            coro slot may carry a stale done=1/result from the previous task). */
         while (!(__atomic_load_n(&target->task_token, __ATOMIC_ACQUIRE) == want &&
                  __atomic_load_n(&target->task_done, __ATOMIC_ACQUIRE))) {
+            if (coro_cancelled()) break;
             jogrt_yield();
         }
     }
     if (!out || size == 0) return;
-    n = target->result_size;
-    if (n > size) n = size;
-    if (n > 0 && target->result) mem_cpy(out, target->result, n);
+    chans_lock();
+    if (__atomic_load_n(&target->task_token, __ATOMIC_ACQUIRE) == want &&
+        __atomic_load_n(&target->task_done, __ATOMIC_ACQUIRE)) {
+        n = target->result_size;
+        if (n > size) n = size;
+        if (n > 0 && target->result) mem_cpy(out, target->result, n);
+    } else {
+        /* Cancelled or recycled slot: the awaited result is gone. Zero fill. */
+        n = 0;
+    }
+    chans_unlock();
     if (size > n) mem_set((unsigned char *)out + n, 0, size - n);
 }

@@ -1,0 +1,15 @@
+import std.testing
+
+// JOG-002.71: a late dispatcher change after the scheduler is armed must panic
+// cleanly, not SIGSEGV. The smoke module's shared process is pinned to single
+// mode by dispatcher_single_twice / valued_task_join, so the deterministic
+// in-process regression is the POOL late path (linux_x64_coro.s:511) — it loads
+// the same jogrt_disp_late_msg_len symbol (site 476's fix) and asserts the
+// process survives a caught late panic. Fresh-process single-late coverage:
+// /tmp/opencode/wave13-repro/t68b + t68c repros.
+
+@test
+fn pool_late_panics() with (t: testing.Testing) {
+    dispatcher_single()
+    t.expectPanic(() -> { dispatcher_pool(2) })
+}

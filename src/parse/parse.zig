@@ -334,9 +334,9 @@ pub const Parser = struct {
 
     fn filterUserAttrs(allocator: std.mem.Allocator, attrs: []const ast.Attr) ParseError![]ast.Attr {
         const skip = [_][]const u8{
-            "link",     "export", "test",      "packed",    "intrinsic", "opaque",
-            "Annotation", "union", "align",    "unchecked", "extern",    "systemStack",
-            "blocking", "bench",  "fuzz",      "threadLocal",
+            "link",       "export", "test",  "packed",      "intrinsic", "opaque",
+            "Annotation", "union",  "align", "unchecked",   "extern",    "systemStack",
+            "blocking",   "bench",  "fuzz",  "threadLocal",
         };
         var out: std.ArrayListUnmanaged(ast.Attr) = .{};
         for (attrs) |a| {
@@ -1292,6 +1292,9 @@ pub const Parser = struct {
                     .slasheq => .div,
                     .percenteq => .rem,
                     else => {
+                        // JOG-002.73: a bare statement-position when discards its
+                        // value — else not required. Value positions unmark it.
+                        if (e.* == .when_expr) e.when_expr.stmt_pos = true;
                         return .{ .expr = e };
                     },
                 };

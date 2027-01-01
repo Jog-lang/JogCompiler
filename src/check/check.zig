@@ -843,10 +843,13 @@ fn checkBlock(
     diags: *std.ArrayListUnmanaged(Diagnostic),
     parent_scope: ?*Scope,
 ) CheckError!void {
-    _ = try checkBlockValue(a, types, fns, structs, methods, block, diags, parent_scope);
+    _ = try checkBlockValue(a, types, fns, structs, methods, block, diags, parent_scope, false);
 }
 
 /// Typecheck a block; return the type of its last expression statement (block value), or void.
+/// consume_value: true when the last expression's value is USED (if-expr branch, lambda body) —
+/// a value-when there needs else. false (checkBlock, deferred wrap, etc.) means the last
+/// expression is still a discarded statement, so statement-when stays legal.
 fn checkBlockValue(
     a: std.mem.Allocator,
     types: *std.StringHashMapUnmanaged(*TypeInfo),
@@ -856,6 +859,7 @@ fn checkBlockValue(
     block: *ast.Block,
     diags: *std.ArrayListUnmanaged(Diagnostic),
     parent_scope: ?*Scope,
+    consume_value: bool,
 ) CheckError!*TypeInfo {
     var scope = Scope{
         .parent = parent_scope,
@@ -869,6 +873,11 @@ fn checkBlockValue(
     }
     const last = block.stmts[last_i];
     if (last == .expr) {
+        // JOG-002.73: when the block's last expression is consumed as a VALUE (even
+        // though the parser saw statement position), a when here needs else.
+        if (consume_value) {
+            if (last.expr.* == .when_expr) last.expr.when_expr.stmt_pos = false;
+        }
         return try checkExpr(a, types, fns, structs, methods, &scope, last.expr, diags);
     }
     try checkStmt(a, types, fns, structs, methods, &scope, last, diags);
@@ -1519,6 +1528,12 @@ fn checkExpr(
                         for (c.args) |arg| _ = try checkExpr(a, types, fns, structs, methods, scope, arg, diags);
                         for (c.with_args) |w| _ = try checkExpr(a, types, fns, structs, methods, scope, w, diags);
                         if (v.ty.fn_ret) |r| return r;
+                        // JOG-002.74: a fn-value bound to a bare fn name is typed
+                        // name-only (.iface_fn sites at 1137/1654) with fn_ret=null;
+                        // recover the declared return type from the fn declaration.
+                        if (fns.get(v.ty.name)) |fd| {
+                            if (fd.ret) |r| return try resolveTypeExpr(a, types, r, diags);
+                        }
                         return try voidType(a);
                     }
                 }
@@ -1761,6 +1776,35 @@ fn checkExpr(
                 const bt = try checkExpr(a, types, fns, structs, methods, scope, eb, diags);
                 if (result == null) result = bt;
             }
+            // JOG-002.73 (Ivan 2026-12-31): a value-when without else used to
+            // silently return 0 on an uncovered variant; now it needs else
+            // UNLESS every enum variant is covered (exhaustive matches are
+            // legal without else). Statement-when is exempt (stmt_pos set by
+            // the parser; block-value clears it).
+            if (w.else_body == null and !w.stmt_pos) {
+                var exhaustive = false;
+                if (scrut_t.kind == .enum_ty) {
+                    if (scrut_t.enum_decl) |ed| {
+                        exhaustive = true;
+                        for (ed.variants) |v| {
+                            var covered = false;
+                            for (w.arms) |arm| {
+                                if (std.mem.eql(u8, arm.pattern, v.name)) {
+                                    covered = true;
+                                    break;
+                                }
+                            }
+                            if (!covered) {
+                                exhaustive = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!exhaustive) {
+                    try emitDiag(a, diags, e, 1, 1, "when used as a value requires an else arm (JOG-002.73) unless every variant is covered");
+                }
+            }
             return result orelse try voidType(a);
         },
         .if_expr => |ifs| {
@@ -1770,9 +1814,9 @@ fn checkExpr(
             if (nullCheckIdent(ifs.cond)) |name| {
                 try then_scope.narrowed.put(a, name, {});
             }
-            const then_t = try checkBlockValue(a, types, fns, structs, methods, ifs.then_block, diags, &then_scope);
+            const then_t = try checkBlockValue(a, types, fns, structs, methods, ifs.then_block, diags, &then_scope, true);
             if (ifs.else_block) |eb| {
-                const else_t = try checkBlockValue(a, types, fns, structs, methods, eb, diags, scope);
+                const else_t = try checkBlockValue(a, types, fns, structs, methods, eb, diags, scope, true);
                 if (!canAssign(then_t, else_t) and !canAssign(else_t, then_t)) {
                     try emitDiag(a, diags, e, 1, 1, "if expression branches have different types");
                 }
@@ -2207,7 +2251,7 @@ fn checkLambda(
     if (lam.expr_body) |eb| {
         body_ty = try checkExpr(a, types, fns, structs, methods, &child, eb, diags);
     } else if (lam.block) |b| {
-        body_ty = try checkBlockValue(a, types, fns, structs, methods, b, diags, &child);
+        body_ty = try checkBlockValue(a, types, fns, structs, methods, b, diags, &child, true);
     }
 
     const ti = try a.create(TypeInfo);
@@ -2540,6 +2584,98 @@ test "fn-value param call types its declared ret (JOG-002.66)" {
     var cr = try check(std.testing.allocator, &file);
     defer cr.deinit();
     try std.testing.expect(cr.ok);
+}
+
+test "fn-value bound to fn name keeps return type (JOG-002.74)" {
+    const parse = @import("../parse/parse.zig");
+    // A fn-value bound to a bare fn name is typed name-only (no fn_ret), so
+    // `f(5)` was typed void and the return gate rejected it against i64.
+    const src =
+        \\fn twice(x: i64): i64 = x * 2
+        \\fn g(): i64 { val f = twice; return f(5) }
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(cr.ok);
+}
+
+test "fn-name fallback still diagnoses return mismatch (JOG-002.74)" {
+    const parse = @import("../parse/parse.zig");
+    const src =
+        \\fn twice(x: i64): i64 = x * 2
+        \\fn bad(): str { val f = twice; return f(5) }
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, src);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
+}
+
+test "value-when requires else (JOG-002.73)" {
+    const parse = @import("../parse/parse.zig");
+    // Value position: return-when without else must be diagnosed.
+    const bad =
+        \\enum E { A B }
+        \\fn f(): i64 { val e = E.B; return when e { A -> 1 } }
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, bad);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(!cr.ok);
+    if (cr.diagnostics.len == 0) return error.NoDiag;
+    try std.testing.expect(std.mem.indexOf(u8, cr.diagnostics[0].message, "requires an else arm") != null);
+
+    // Statement position: no else stays legal.
+    const ok =
+        \\enum E { A B }
+        \\fn f(e: E) { when e { A -> 0 } }
+        \\fn main() { }
+        \\
+    ;
+    var file2 = try parse.Parser.parseFile(std.testing.allocator, ok);
+    defer file2.deinit();
+    var cr2 = try check(std.testing.allocator, &file2);
+    defer cr2.deinit();
+    try std.testing.expect(cr2.ok);
+}
+
+test "exhaustive value-when omits else (Ivan 2026-12-31)" {
+    const parse = @import("../parse/parse.zig");
+    // Value position, every variant covered: no else needed.
+    const ok =
+        \\enum E { A B C }
+        \\fn f(): i64 { val e = E.B; return when e { A -> 1 B -> 2 C -> 3 } }
+        \\fn main() { }
+        \\
+    ;
+    var file = try parse.Parser.parseFile(std.testing.allocator, ok);
+    defer file.deinit();
+    var cr = try check(std.testing.allocator, &file);
+    defer cr.deinit();
+    try std.testing.expect(cr.ok);
+
+    // Value position, a gap: no else is still an error (JOG-002.73).
+    const gap =
+        \\enum E { A B C }
+        \\fn f(): i64 { val e = E.B; return when e { A -> 1 B -> 2 } }
+        \\fn main() { }
+        \\
+    ;
+    var file2 = try parse.Parser.parseFile(std.testing.allocator, gap);
+    defer file2.deinit();
+    var cr2 = try check(std.testing.allocator, &file2);
+    defer cr2.deinit();
+    try std.testing.expect(!cr2.ok);
 }
 
 test "user print fn shadows the print builtin (JOG-002.66)" {
